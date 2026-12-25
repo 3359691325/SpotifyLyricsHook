@@ -1,0 +1,263 @@
+package io.github.spotifylyricshook.xposed
+
+import android.app.AndroidAppHelper
+import android.media.session.PlaybackState
+import android.os.Build
+import de.robv.android.xposed.XposedBridge
+import io.github.proify.lyricon.lyric.model.LyricWord
+import io.github.proify.lyricon.lyric.model.RichLyricLine
+import io.github.proify.lyricon.lyric.model.Song
+import io.github.proify.lyricon.provider.LyriconFactory
+import io.github.proify.lyricon.provider.ConnectionListener
+import io.github.proify.lyricon.provider.LyriconProvider
+import io.github.spotifylyricshook.config.HookConfig
+import io.github.spotifylyricshook.config.HookPrefs
+import io.github.spotifylyricshook.lyrics.LyricsResult
+import io.github.spotifylyricshook.lyrics.TrackInfo
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * 词幕 (Lyricon) 状态栏歌词桥接器：
+ * 运行在 Spotify 主进程内，通过官方 Lyricon Provider SDK 将替换后的中文/双语歌词
+ * 以及 MediaSession 的 PlaybackState 实时同步给系统界面的 Lyricon 中心服务。
+ */
+object LyriconBridge {
+
+    private const val TAG = "[SpotifyLyricsHook][Lyricon]"
+    private const val SPOTIFY_PKG = "com.spotify.music"
+
+    private val lock = Any()
+    @Volatile private var provider: LyriconProvider? = null
+    @Volatile private var isRegistered: Boolean = false
+    @Volatile private var lastPushedSignature: String = ""
+    private val lastPlaybackStateRef = AtomicReference<PlaybackState?>(null)
+
+    private fun ensureProvider(config: HookConfig): LyriconProvider? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
+
+        if (!config.enabled || !config.sendToLyricon) {
+            synchronized(lock) {
+                if (isRegistered) {
+                    runCatching {
+                        provider?.player?.setSong(null)
+                        provider?.unregister()
+                    }
+                    isRegistered = false
+                    lastPushedSignature = ""
+                    XposedBridge.log("$TAG 已关闭词幕推送并注销连接")
+                }
+            }
+            return null
+        }
+
+        synchronized(lock) {
+            var current = provider
+            if (current == null) {
+                val appCtx = runCatching { AndroidAppHelper.currentApplication() }.getOrNull() ?: return null
+                current = runCatching {
+                    LyriconFactory.createProvider(
+                        context = appCtx,
+                        providerPackageName = HookPrefs.MODULE_PACKAGE,
+                        playerPackageName = SPOTIFY_PKG,
+                        processName = SPOTIFY_PKG
+                    ).apply {
+                        autoSync = true
+                        service.addConnectionListener(object : ConnectionListener {
+                            override fun onConnected(provider: LyriconProvider) {
+                                XposedBridge.log("$TAG 已连接词幕中心服务")
+                                DebugSnapshotReporter.log("词幕状态栏已连接")
+                            }
+
+                            override fun onReconnected(provider: LyriconProvider) {
+                                XposedBridge.log("$TAG 已重连词幕中心服务")
+                                DebugSnapshotReporter.log("词幕状态栏已重连")
+                            }
+
+                            override fun onDisconnected(provider: LyriconProvider) {
+                                XposedBridge.log("$TAG 词幕中心服务已断开")
+                            }
+
+                            override fun onConnectTimeout(provider: LyriconProvider) {
+                                XposedBridge.log("$TAG 连接词幕中心服务超时（请确认词幕模块已在 LSPosed 启用并勾选系统界面）")
+                                DebugSnapshotReporter.log("词幕连接超时，请检查词幕模块")
+                            }
+                        })
+                    }
+                }.onFailure {
+                    XposedBridge.log("$TAG 创建 LyriconProvider 失败: ${it.message}")
+                }.getOrNull() ?: return null
+                provider = current
+            }
+
+            if (!isRegistered) {
+                runCatching {
+                    current.register()
+                    isRegistered = true
+                    XposedBridge.log("$TAG 已向词幕中心服务发起注册 (provider=${HookPrefs.MODULE_PACKAGE}, player=$SPOTIFY_PKG)")
+                }.onFailure {
+                    XposedBridge.log("$TAG 注册 LyriconProvider 失败: ${it.message}")
+                }
+            }
+            return current
+        }
+    }
+
+    fun onTrackChanged(track: TrackInfo, config: HookConfig) {
+        val p = ensureProvider(config) ?: return
+        lastPushedSignature = ""
+        val songId = buildStableSongId(track)
+        runCatching {
+            p.player.setSong(
+                Song(
+                    id = songId,
+                    name = track.title.ifBlank { null },
+                    artist = track.artist.ifBlank { null },
+                    duration = track.durationMs.coerceAtLeast(0L),
+                    lyrics = emptyList()
+                )
+            )
+            lastPlaybackStateRef.get()?.let { p.player.setPlaybackState(it) }
+        }.onFailure {
+            XposedBridge.log("$TAG 同步切歌占位失败: ${it.message}")
+        }
+    }
+
+    fun onPlaybackStateChanged(state: PlaybackState?, config: HookConfig) {
+        lastPlaybackStateRef.set(state)
+        val p = ensureProvider(config) ?: return
+        runCatching {
+            p.player.setPlaybackState(state)
+        }.onFailure {
+            XposedBridge.log("$TAG 同步 PlaybackState 失败: ${it.message}")
+        }
+    }
+
+    fun pushLyrics(track: TrackInfo, result: LyricsResult, config: HookConfig, force: Boolean = false) {
+        val p = ensureProvider(config) ?: return
+        if (result.lines.isEmpty()) return
+
+        val adjusted = result.withOffset(config.lyriconOffsetMs.toLong())
+        val songId = buildStableSongId(track)
+        val firstLine = adjusted.lines.firstOrNull()
+        val sig = "$songId|${adjusted.provider}|${adjusted.lines.size}|${firstLine?.startTimeMs}|${firstLine?.words.hashCode()}|bi=${config.enableBilingual}|lo=${config.lyriconOffsetMs}"
+        if (!force && sig == lastPushedSignature) return
+        lastPushedSignature = sig
+
+        val (richLines, hasTranslation) = buildRichLyricLines(adjusted, track.durationMs)
+        if (richLines.isEmpty()) return
+        val hasWords = richLines.any { !it.words.isNullOrEmpty() }
+
+        val computedDuration = maxOf(
+            track.durationMs,
+            richLines.lastOrNull()?.end ?: 0L
+        )
+
+        val song = Song(
+            id = songId,
+            name = track.title.ifBlank { null },
+            artist = track.artist.ifBlank { null },
+            duration = computedDuration,
+            lyrics = richLines
+        )
+
+        runCatching {
+            p.player.setSong(song)
+            p.player.setDisplayTranslation(config.enableBilingual && hasTranslation)
+            lastPlaybackStateRef.get()?.let { p.player.setPlaybackState(it) }
+            val modeLabel = if (hasWords) "逐字" else "逐行"
+            if (config.verboseLog) {
+                XposedBridge.log("$TAG 已推送词幕($modeLabel): ${track.title} -> ${result.provider} (${richLines.size} 行, 双语=$hasTranslation, 偏移=${config.lyriconOffsetMs}ms)")
+            }
+            DebugSnapshotReporter.log("已推送词幕($modeLabel): ${track.title} (${richLines.size}行)")
+        }.onFailure {
+            XposedBridge.log("$TAG 推送歌词到词幕失败: ${it.message}")
+        }
+    }
+
+    private fun buildStableSongId(track: TrackInfo): String {
+        val normTitle = track.title.trim().lowercase()
+        val normArtist = track.artist.trim().lowercase()
+        return if (normTitle.isNotBlank()) {
+            "spotify:$normTitle|$normArtist"
+        } else {
+            "spotify:${track.trackId.ifBlank { "unknown" }}"
+        }
+    }
+
+    private fun buildRichLyricLines(
+        result: LyricsResult,
+        trackDurationMs: Long
+    ): Pair<List<RichLyricLine>, Boolean> {
+        val sorted = result.lines
+            .filter { it.words.isNotBlank() }
+            .sortedBy { it.startTimeMs }
+        if (sorted.isEmpty()) return emptyList<RichLyricLine>() to false
+
+        var hasTranslation = false
+        val out = ArrayList<RichLyricLine>(sorted.size)
+
+        for (i in sorted.indices) {
+            val cur = sorted[i]
+            val begin = cur.startTimeMs.coerceAtLeast(0L)
+            val nextBegin = if (i + 1 < sorted.size) {
+                sorted[i + 1].startTimeMs
+            } else {
+                maxOf(trackDurationMs, begin + 5000L)
+            }
+            val baseEnd = when {
+                cur.endTimeMs > begin -> cur.endTimeMs
+                nextBegin > begin -> nextBegin
+                else -> begin + 3000L
+            }
+
+            val raw = cur.words.trim()
+            val mainText: String
+            val transText: String?
+            if (raw.contains('\n')) {
+                val parts = raw.split('\n', limit = 2)
+                val first = parts[0].trim()
+                val second = parts.getOrNull(1)?.trim().orEmpty()
+                if (first.isNotBlank() && second.isNotBlank()) {
+                    mainText = first
+                    transText = second
+                    hasTranslation = true
+                } else {
+                    mainText = first.ifBlank { second }
+                    transText = null
+                }
+            } else {
+                mainText = raw
+                transText = null
+            }
+
+            if (mainText.isBlank()) continue
+
+            val wordList = if (cur.syllables.isNotEmpty()) {
+                val built = ArrayList<LyricWord>(cur.syllables.size)
+                for (syl in cur.syllables) {
+                    if (syl.text.isEmpty()) continue
+                    val wBegin = syl.startTimeMs.coerceAtLeast(begin)
+                    val wDur = syl.durationMs.coerceAtLeast(1L)
+                    val wEnd = (wBegin + wDur).coerceAtLeast(wBegin + 1L)
+                    built.add(LyricWord(begin = wBegin, end = wEnd, duration = wEnd - wBegin, text = syl.text))
+                }
+                built.ifEmpty { null }
+            } else {
+                null
+            }
+
+            val finalEnd = maxOf(baseEnd, wordList?.maxOfOrNull { it.end } ?: baseEnd, begin + 1L)
+            out.add(
+                RichLyricLine(
+                    begin = begin,
+                    end = finalEnd,
+                    duration = (finalEnd - begin).coerceAtLeast(1L),
+                    text = mainText,
+                    words = wordList,
+                    translation = transText
+                )
+            )
+        }
+        return out to hasTranslation
+    }
+}

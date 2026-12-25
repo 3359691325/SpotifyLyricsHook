@@ -1,0 +1,2 @@
+-keep class io.github.spotifylyricshook.xposed.** { *; }
+-keep class org.luckypray.dexkit.** { *; }

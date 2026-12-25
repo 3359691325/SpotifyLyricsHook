@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.SpotifyLyricsHook">
+
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="免修补直接 Hook Spotify 歌词接口，替换为网易云/QQ/酷狗/LRCLIB 中文双语歌词，并支持同步推送到词幕状态栏" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="93" />
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true" />
+
+        <meta-data
+            android:name="lyricon_module"
+            android:value="true" />
+        <meta-data
+            android:name="lyricon_module_author"
+            android:value="SpotifyLyricsHook" />
+        <meta-data
+            android:name="lyricon_module_description"
+            android:value="将 Spotify 替换后的中文/双语歌词同步推送到词幕状态栏显示" />
+        <meta-data
+            android:name="lyricon_module_tags"
+            android:resource="@array/lyricon_module_tags" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.SpotifyLyricsHook">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".debug.DebugSnapshotReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="io.github.spotifylyricshook.ACTION_DEBUG_SNAPSHOT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
