@@ -72,7 +72,7 @@ object KuGouLyricsProvider {
             LyricsEngine.scoreCandidate(meta, it.title, it.artist, it.durationMs)
         }
 
-        for (song in ordered.take(3)) {
+        for (song in ordered.take(2)) {
             val result = fetchLyricsForSong(song, enableBilingual)
             if (LyricsEngine.isUsableLyrics(result)) {
                 return result
@@ -215,6 +215,11 @@ object KuGouLyricsProvider {
         return inflateToUtf8(xored)
     }
 
+    private data class KrcLanguageExtras(
+        val translations: List<String> = emptyList(),
+        val romanizations: List<String> = emptyList()
+    )
+
     internal fun parseKrc(krcText: String, enableBilingual: Boolean): List<LyricLine> {
         data class RawKrcLine(
             val startMs: Long,
@@ -225,7 +230,7 @@ object KuGouLyricsProvider {
         val tagOffset = LyricsEngine.parseOffsetTag(krcText)
         val krcWordRegex = Regex("<(\\d+),(\\d+),\\d+>([^<]*)")
         val rawLines = mutableListOf<RawKrcLine>()
-        var translationLines: List<String> = emptyList()
+        var langExtras = KrcLanguageExtras()
 
         krcText.lineSequence().forEach { raw ->
             val line = raw.trim()
@@ -234,7 +239,7 @@ object KuGouLyricsProvider {
             val tagMatch = TAG_LINE_REGEX.matchEntire(line)
             if (tagMatch != null) {
                 if (tagMatch.groupValues[1] == "language") {
-                    translationLines = parseLanguageTranslations(tagMatch.groupValues[2])
+                    langExtras = parseLanguageExtras(tagMatch.groupValues[2])
                 }
                 return@forEach
             }
@@ -264,42 +269,91 @@ object KuGouLyricsProvider {
         for (i in rawLines.indices) {
             val item = rawLines[i]
             if (item.text.isBlank()) continue
-            val trans = if (enableBilingual && i < translationLines.size) {
-                translationLines[i].trim()
+            val trans = if (enableBilingual && i < langExtras.translations.size) {
+                langExtras.translations[i].trim().takeIf { it != "//" && !it.equals(item.text, ignoreCase = true) }.orEmpty()
             } else {
                 ""
             }
-            val combined = if (trans.isNotBlank() && trans != item.text) {
-                "${item.text}\n$trans"
+            val roma = if (enableBilingual && i < langExtras.romanizations.size) {
+                langExtras.romanizations[i].trim().takeIf { it != "//" && !it.equals(item.text, ignoreCase = true) }.orEmpty()
             } else {
-                item.text
+                ""
             }
+            val secondary = trans.ifBlank { roma }
+            val combined = if (secondary.isNotBlank()) "${item.text}\n$secondary" else item.text
             val endMs = if (item.durationMs > 0L) item.startMs + item.durationMs else 0L
-            result.add(LyricLine(item.startMs, combined, endMs, item.syllables))
+            result.add(
+                LyricLine(
+                    startTimeMs = item.startMs,
+                    words = combined,
+                    endTimeMs = endMs,
+                    syllables = item.syllables,
+                    translation = trans,
+                    romanization = roma
+                )
+            )
         }
         return result.sortedBy { it.startTimeMs }
     }
 
-    private fun parseLanguageTranslations(base64Tag: String): List<String> {
-        if (base64Tag.isBlank()) return emptyList()
-        return runCatching<List<String>> {
+    private fun joinKrcPhoneticTokens(tokens: List<String>): String {
+        val nonBlank = tokens.map { it.trim() }.filter { it.isNotEmpty() }
+        if (nonBlank.isEmpty()) return ""
+        val sb = StringBuilder()
+        for (tok in nonBlank) {
+            if (sb.isNotEmpty()) {
+                val prev = sb[sb.length - 1]
+                val next = tok[0]
+                val needsSpace = (prev.isLetterOrDigit() && prev.code < 128) || (next.isLetterOrDigit() && next.code < 128)
+                if (needsSpace) sb.append(' ')
+            }
+            sb.append(tok)
+        }
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun parseLanguageExtras(base64Tag: String): KrcLanguageExtras {
+        if (base64Tag.isBlank()) return KrcLanguageExtras()
+        return runCatching {
             val jsonStr = String(java.util.Base64.getMimeDecoder().decode(base64Tag), Charsets.UTF_8)
-            val contentArr = JSONObject(jsonStr).optJSONArray("content") ?: return@runCatching emptyList()
+            val contentArr = JSONObject(jsonStr).optJSONArray("content") ?: return@runCatching KrcLanguageExtras()
+            var translations: List<String> = emptyList()
+            var romanizations: List<String> = emptyList()
+
             for (i in 0 until contentArr.length()) {
                 val item = contentArr.optJSONObject(i) ?: continue
-                if (item.optInt("type", -1) == 1) {
-                    val lyricContent = item.optJSONArray("lyricContent") ?: continue
-                    val out = ArrayList<String>(lyricContent.length())
-                    for (j in 0 until lyricContent.length()) {
-                        val sub = lyricContent.optJSONArray(j)
-                        val t = if (sub != null && sub.length() > 0) sub.optString(0).orEmpty() else ""
-                        out.add(t)
+                val type = item.optInt("type", -1)
+                val lyricContent = item.optJSONArray("lyricContent") ?: continue
+                when (type) {
+                    1 -> if (translations.isEmpty()) {
+                        val out = ArrayList<String>(lyricContent.length())
+                        for (j in 0 until lyricContent.length()) {
+                            val sub = lyricContent.optJSONArray(j)
+                            val t = if (sub != null && sub.length() > 0) sub.optString(0).orEmpty() else ""
+                            out.add(t)
+                        }
+                        translations = out
                     }
-                    return@runCatching out
+                    0 -> if (romanizations.isEmpty()) {
+                        val out = ArrayList<String>(lyricContent.length())
+                        for (j in 0 until lyricContent.length()) {
+                            val sub = lyricContent.optJSONArray(j)
+                            if (sub == null || sub.length() == 0) {
+                                out.add("")
+                            } else {
+                                val tokens = ArrayList<String>(sub.length())
+                                for (k in 0 until sub.length()) {
+                                    tokens.add(sub.optString(k).orEmpty())
+                                }
+                                out.add(joinKrcPhoneticTokens(tokens))
+                            }
+                        }
+                        romanizations = out
+                    }
                 }
             }
-            emptyList()
-        }.getOrDefault(emptyList())
+            KrcLanguageExtras(translations = translations, romanizations = romanizations)
+        }.getOrDefault(KrcLanguageExtras())
     }
 
     private fun signParams(

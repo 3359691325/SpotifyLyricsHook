@@ -91,7 +91,7 @@ object QqMusicLyricsProvider {
             LyricsEngine.scoreCandidate(meta, it.title, it.artist, it.durationMs)
         }
 
-        for (song in ordered.take(3)) {
+        for (song in ordered.take(2)) {
             val result = fetchLyricsForSong(song, enableBilingual)
             if (LyricsEngine.isUsableLyrics(result)) {
                 return result
@@ -296,7 +296,7 @@ object QqMusicLyricsProvider {
             put("crypt", 1)
             put("qrc", 1)
             put("trans", 1)
-            put("roma", 0)
+            put("roma", 1)
             put("cv", 2111)
             put("ct", 19)
             put("lrc_t", 0)
@@ -326,16 +326,29 @@ object QqMusicLyricsProvider {
             val data = JSONObject(raw).optJSONObject("req_0")?.optJSONObject("data") ?: return null
             val rawLyric = data.optString("lyric")
             val rawTrans = data.optString("trans")
+            val rawRoma = data.optString("roma")
             if (rawLyric.isBlank()) return null
 
             val decodedLyric = decodeQqLyricPayload(rawLyric)
             val mainLines = parseQqLyrics(decodedLyric)
             if (mainLines.isEmpty()) return null
 
-            val finalLines = if (enableBilingual && rawTrans.isNotBlank()) {
-                val decodedTrans = decodeQqLyricPayload(rawTrans)
-                val transLines = parseQqLyrics(decodedTrans)
-                if (transLines.isNotEmpty()) mergeQqBilingual(mainLines, transLines) else mainLines
+            val finalLines = if (enableBilingual && (rawTrans.isNotBlank() || rawRoma.isNotBlank())) {
+                val transLines = if (rawTrans.isNotBlank()) {
+                    parseQqLyrics(decodeQqLyricPayload(rawTrans))
+                } else {
+                    emptyList()
+                }
+                val romaLines = if (rawRoma.isNotBlank()) {
+                    parseQqLyrics(decodeQqLyricPayload(rawRoma))
+                } else {
+                    emptyList()
+                }
+                if (transLines.isNotEmpty() || romaLines.isNotEmpty()) {
+                    mergeQqBilingual(mainLines, transLines, romaLines)
+                } else {
+                    mainLines
+                }
             } else {
                 mainLines
             }
@@ -433,36 +446,59 @@ object QqMusicLyricsProvider {
         return result.sortedBy { it.startTimeMs }
     }
 
-    internal fun mergeQqBilingual(main: List<LyricLine>, trans: List<LyricLine>): List<LyricLine> {
+    internal fun mergeQqBilingual(
+        main: List<LyricLine>,
+        trans: List<LyricLine>,
+        roma: List<LyricLine> = emptyList()
+    ): List<LyricLine> {
         val sortedTrans = trans.sortedBy { it.startTimeMs }
+        val sortedRoma = roma.sortedBy { it.startTimeMs }
         var transIdx = 0
+        var romaIdx = 0
         val out = ArrayList<LyricLine>(main.size)
 
         for (i in main.indices) {
             val orig = main[i]
             val winStart = orig.startTimeMs
             val winEnd = if (i < main.size - 1) main[i + 1].startTimeMs else Long.MAX_VALUE
-            var matched = ""
 
+            var matchedTrans = ""
             while (transIdx < sortedTrans.size) {
                 val t = sortedTrans[transIdx]
                 if (t.startTimeMs < winStart - 500L) {
                     transIdx++
                     continue
                 }
-                if (t.startTimeMs >= winEnd) {
-                    break
-                }
-                matched = t.words.trim()
+                if (t.startTimeMs >= winEnd) break
+                matchedTrans = t.words.trim()
                 transIdx++
                 break
             }
 
-            if (matched.isNotBlank() && matched != "//" && matched != orig.words) {
-                out.add(orig.copy(words = "${orig.words}\n$matched"))
-            } else {
-                out.add(orig)
+            var matchedRoma = ""
+            while (romaIdx < sortedRoma.size) {
+                val r = sortedRoma[romaIdx]
+                if (r.startTimeMs < winStart - 500L) {
+                    romaIdx++
+                    continue
+                }
+                if (r.startTimeMs >= winEnd) break
+                matchedRoma = r.words.trim()
+                romaIdx++
+                break
             }
+
+            val cleanTrans = matchedTrans.takeIf { it.isNotBlank() && it != "//" && !it.equals(orig.words, ignoreCase = true) }.orEmpty()
+            val cleanRoma = matchedRoma.takeIf { it.isNotBlank() && it != "//" && !it.equals(orig.words, ignoreCase = true) }.orEmpty()
+            val secondary = cleanTrans.ifBlank { cleanRoma }
+            val mergedWords = if (secondary.isNotBlank()) "${orig.words}\n$secondary" else orig.words
+            out.add(
+                orig.copy(
+                    words = mergedWords,
+                    translation = cleanTrans,
+                    romanization = cleanRoma
+                )
+            )
         }
         return out
     }

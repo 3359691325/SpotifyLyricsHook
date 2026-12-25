@@ -54,18 +54,30 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         private const val SPOTIFY_PKG = "com.spotify.music"
         private const val SCROLL_TPL_CACHE_FILE = "slh_scroll_card_tpl.dat"
         private const val COLOR_DATA_CACHE_FILE = "slh_color_data.bin"
-        private const val SCROLL_TPL_FORMAT_VERSION = 1
+        private const val LYRICS_DISK_CACHE_DIR = "slh_lyrics_cache_v2"
+        private const val MAX_DISK_CACHE_FILES = 80
+        private const val SCROLL_TPL_FORMAT_VERSION = 2
     }
+
+    private data class ScrollCardTemplate(
+        val itemCls: Class<*>,
+        val bytes: ByteArray,
+        val srcTrackId: String,
+        val listFieldName: String = "",
+        val protoFieldNum: Int = -1
+    )
 
     private val currentTrackRef = AtomicReference<TrackInfo?>(null)
     private val trackInfoById = ConcurrentHashMap<String, TrackInfo>()
     private val lyricsCacheByKey = ConcurrentHashMap<String, Pair<LyricsResult, String>>()
     private val inFlightLyrics = ConcurrentHashMap<String, CompletableFuture<Pair<LyricsResult?, String>>>()
-    private val prefetchExecutor = Executors.newCachedThreadPool()
+    private val prefetchExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "slh-prefetch").apply { isDaemon = true }
+    }
     @Volatile private var lastSourceSignature: String = ""
-    @Volatile private var lastLyriconSyncSig: String = "" 
+    @Volatile private var lastLyriconSyncSig: String = ""
     private val scrollLogCounter = AtomicInteger(0)
-    private val cachedLyricsCardTemplate = AtomicReference<Triple<Class<*>, ByteArray, String>?>(null)
+    private val cachedLyricsCardTemplate = AtomicReference<ScrollCardTemplate?>(null)
     private val loadedScrollTplFromDisk = AtomicBoolean(false)
     private val savedScrollTplToDisk = AtomicBoolean(false)
     private val cardTraceCounter = AtomicInteger(0)
@@ -156,7 +168,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                         if (cfg.enabled && cfg.sendToLyricon) {
                             runCatching { xOverridePrefs.reload() }
                             val ovVer = LyricsOverrideStore.getVersion(xOverridePrefs)
-                            val syncSig = "${cfg.globalOffsetMs}|${cfg.lyriconOffsetMs}|${cfg.enableBilingual}|$ovVer"
+                            val syncSig = "${cfg.globalOffsetMs}|${cfg.lyriconOffsetMs}|${cfg.effectiveBilingualMode.name}|${cfg.secondaryMode.name}|${cfg.convertToSimplified}|$ovVer"
                             if (lastLyriconSyncSig.isNotEmpty() && syncSig != lastLyriconSyncSig) {
                                 lastLyriconSyncSig = syncSig
                                 val cur = currentTrackRef.get()
@@ -521,6 +533,28 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         }
     }
 
+    private fun extractTrackIdFromArgs(args: Array<out Any?>?): Pair<String, String> {
+        val uriRegex = Regex("spotify:track:([A-Za-z0-9]{15,30})")
+        val rawIdRegex = Regex("^[A-Za-z0-9]{22}$")
+        if (args != null) {
+            for (arg in args) {
+                val s = arg?.toString() ?: continue
+                uriRegex.find(s)?.let { m ->
+                    val tid = m.groupValues[1]
+                    return "spotify:track:$tid" to tid
+                }
+            }
+            for (arg in args) {
+                val s = arg?.toString()?.trim() ?: continue
+                if (rawIdRegex.matches(s)) {
+                    return "spotify:track:$s" to s
+                }
+            }
+        }
+        val curTid = currentTrackRef.get()?.trackId.orEmpty()
+        return if (curTid.isNotBlank()) "spotify:track:$curTid" to curTid else "" to ""
+    }
+
     private fun wrapScrollSingleForInspect(
         ifaceName: String,
         method: Method,
@@ -535,8 +569,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
             it.name == "map" && it.parameterTypes.size == 1 && it.parameterTypes[0] == rxFunctionClass
         } ?: return result
 
-        val trackUri = args?.firstOrNull()?.toString().orEmpty()
-        val trackId = trackUri.removePrefix("spotify:track:")
+        val (trackUri, trackId) = extractTrackIdFromArgs(args)
         val mapper = Proxy.newProxyInstance(classLoader, arrayOf(rxFunctionClass)) { _, fnMethod, fnArgs ->
             if (fnMethod.name != "apply" || fnArgs.isNullOrEmpty()) return@newProxyInstance null
             val emitted = fnArgs[0] ?: return@newProxyInstance null
@@ -545,45 +578,144 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         return runCatching { mapMethod.invoke(result, mapper) ?: result }.getOrDefault(result)
     }
 
+    private data class ScrollCardTarget(
+        val parentObj: Any,
+        val structField: Field?,
+        val structObj: Any,
+        val listField: Field,
+        val cardList: List<*>
+    )
+
+    private fun findScrollCardTarget(rootObj: Any, preferredListFieldName: String?, preferredItemCls: Class<*>?): ScrollCardTarget? {
+        fun pickListField(container: Any): Pair<Field, List<*>>? {
+            val fields = collectAllFields(container.javaClass).filter {
+                !Modifier.isStatic(it.modifiers) && List::class.java.isAssignableFrom(it.type)
+            }
+            if (fields.isEmpty()) return null
+            // 1. 优先命中已记住的卡片列表字段名
+            if (!preferredListFieldName.isNullOrBlank()) {
+                fields.firstOrNull { it.name == preferredListFieldName }?.let { f ->
+                    f.isAccessible = true
+                    (runCatching { f.get(container) }.getOrNull() as? List<*>)?.let { return f to it }
+                }
+            }
+            // 2. 查找包含官方歌词卡或已知卡片类型的 List
+            for (f in fields) {
+                f.isAccessible = true
+                val list = runCatching { f.get(container) }.getOrNull() as? List<*> ?: continue
+                if (list.any { item ->
+                        item != null && (
+                            (preferredItemCls != null && preferredItemCls.isInstance(item)) ||
+                                isLyricsScrollCardItem(item)
+                            )
+                    }
+                ) {
+                    return f to list
+                }
+            }
+            // 3. 查找首个非空 Protobuf 消息 List，否则退回首个 List
+            var firstPair: Pair<Field, List<*>>? = null
+            for (f in fields) {
+                f.isAccessible = true
+                val list = runCatching { f.get(container) }.getOrNull() as? List<*> ?: continue
+                if (firstPair == null) firstPair = f to list
+                if (list.isNotEmpty() && list.firstOrNull()?.let { invokeToByteArray(it) != null } == true) {
+                    return f to list
+                }
+            }
+            return firstPair
+        }
+
+        // 路径 A：优先查找字段类型名含 NpvScrollStructure 的容器
+        for (f in collectAllFields(rootObj.javaClass)) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            if (f.type.simpleName.contains("NpvScrollStructure", ignoreCase = true) ||
+                f.type.simpleName.contains("ScrollStructure", ignoreCase = true)
+            ) {
+                f.isAccessible = true
+                val structObj = runCatching { f.get(rootObj) }.getOrNull() ?: continue
+                val pair = pickListField(structObj)
+                if (pair != null) {
+                    return ScrollCardTarget(rootObj, f, structObj, pair.first, pair.second)
+                }
+            }
+        }
+
+        // 路径 B：自身直接包含卡片 List
+        pickListField(rootObj)?.let { (lf, list) ->
+            return ScrollCardTarget(rootObj, null, rootObj, lf, list)
+        }
+
+        // 路径 C：递归 1 层非 JDK 子对象（兼容混淆后 NpvScrollStructure 类名变化）
+        for (f in collectAllFields(rootObj.javaClass)) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            if (f.type.isPrimitive || f.type == String::class.java) continue
+            if (f.type.name.startsWith("java.") || f.type.name.startsWith("android.")) continue
+            f.isAccessible = true
+            val child = runCatching { f.get(rootObj) }.getOrNull() ?: continue
+            val pair = pickListField(child)
+            if (pair != null) {
+                return ScrollCardTarget(rootObj, f, child, pair.first, pair.second)
+            }
+        }
+        return null
+    }
+
     private fun handleNpvScrollResponse(emitted: Any, trackUri: String, trackId: String, classLoader: ClassLoader): Any {
         return runCatching {
-            val structField = emitted.javaClass.declaredFields.firstOrNull {
-                !Modifier.isStatic(it.modifiers) && it.type.simpleName.contains("NpvScrollStructure")
-            } ?: return emitted
-            structField.isAccessible = true
-            val structObj = structField.get(emitted) ?: return emitted
+            val cfg = readConfig()
+            val effectiveTrackId = trackId.ifBlank { currentTrackRef.get()?.trackId.orEmpty() }
 
-            // 在 NpvScrollStructure 中查找保存卡片项的 List 字段
-            val listField = collectAllFields(structObj.javaClass).firstOrNull { f ->
-                !Modifier.isStatic(f.modifiers) && List::class.java.isAssignableFrom(f.type)
-            }
-            if (listField == null) {
-                if (scrollLogCounter.incrementAndGet() <= 4) {
-                    val fs = collectAllFields(structObj.javaClass).filter { !Modifier.isStatic(it.modifiers) }.joinToString(",") { "${it.name}:${it.type.simpleName}" }
-                    XposedBridge.log("$TAG [Scroll结构][$trackId] 无List字段: [$fs]")
+            // 提前热身外部歌词预取，让底部卡片出现时歌词已经就绪
+            if (cfg.enabled && effectiveTrackId.isNotBlank()) {
+                val warmMeta = trackInfoById[effectiveTrackId]
+                    ?: currentTrackRef.get()?.takeIf { it.title.isNotBlank() }
+                if (warmMeta != null) {
+                    prefetchLyricsAsync(warmMeta, cfg)
                 }
-                return emitted
             }
-            listField.isAccessible = true
-            val cardList = listField.get(structObj) as? List<*> ?: return emitted
+
+            val unwrapped = unwrapRetrofitResponseBody(emitted) ?: emitted
+            val cachedTpl = cachedLyricsCardTemplate.get()
+                ?: loadScrollCardTemplateFromDisk(classLoader)?.also { loaded ->
+                    cachedLyricsCardTemplate.compareAndSet(null, loaded)
+                }
+
+            val target = findScrollCardTarget(
+                rootObj = unwrapped,
+                preferredListFieldName = cachedTpl?.listFieldName,
+                preferredItemCls = cachedTpl?.itemCls
+            ) ?: return emitted
+
+            val cardList = target.cardList
 
             if (scrollLogCounter.incrementAndGet() <= 6) {
                 val itemsSummary = cardList.mapIndexed { idx, item ->
                     if (item == null) "$idx:null" else "$idx:${summarizeProtoItem(item)}"
                 }.joinToString(" | ")
-                XposedBridge.log("$TAG [Scroll卡片][$trackId] count=${cardList.size}: $itemsSummary")
+                XposedBridge.log("$TAG [Scroll卡片][$effectiveTrackId] count=${cardList.size}: $itemsSummary")
             }
 
             val lyricsItem = cardList.firstOrNull { item -> item != null && isLyricsScrollCardItem(item) }
 
             if (lyricsItem != null) {
                 val bytes = invokeToByteArray(lyricsItem)
-                if (bytes != null && bytes.isNotEmpty()) {
+                if (bytes != null && bytes.isNotEmpty() && effectiveTrackId.isNotBlank()) {
+                    val structBytes = invokeToByteArray(target.structObj)
+                    val protoFieldNum = SpotifyLyricsProtobuf.findRepeatedFieldNumberForElement(structBytes, bytes) ?: -1
                     val isFirstInMem = cachedLyricsCardTemplate.get() == null
-                    if (isFirstInMem || savedScrollTplToDisk.compareAndSet(false, true)) {
-                        cachedLyricsCardTemplate.set(Triple(lyricsItem.javaClass, bytes, trackId))
-                        val saved = saveScrollCardTemplateToDisk(lyricsItem.javaClass.name, trackId, bytes)
-                        XposedBridge.log("$TAG [Scroll歌词卡] 已缓存模板 (from=$trackId, cls=${lyricsItem.javaClass.simpleName}, len=${bytes.size}, disk=$saved)")
+                    val needUpgradeFieldNum = cachedTpl != null && cachedTpl.protoFieldNum <= 0 && protoFieldNum > 0
+                    if (isFirstInMem || needUpgradeFieldNum || savedScrollTplToDisk.compareAndSet(false, true)) {
+                        val nextTpl = ScrollCardTemplate(
+                            itemCls = lyricsItem.javaClass,
+                            bytes = bytes,
+                            srcTrackId = effectiveTrackId,
+                            listFieldName = target.listField.name,
+                            protoFieldNum = protoFieldNum
+                        )
+                        cachedLyricsCardTemplate.set(nextTpl)
+                        val saved = saveScrollCardTemplateToDisk(nextTpl)
+                        XposedBridge.log("$TAG [Scroll歌词卡] 已缓存模板 (from=$effectiveTrackId, cls=${lyricsItem.javaClass.simpleName}, field=${target.listField.name}#$protoFieldNum, len=${bytes.size}, disk=$saved)")
                         DebugSnapshotReporter.updateCardStatus("官方卡片 (模板已存盘=$saved)")
                         DebugSnapshotReporter.log("卡片模板已缓存(disk=$saved)")
                     }
@@ -591,26 +723,32 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                 return emitted
             }
 
-            // 当前曲目没有歌词卡片：先尝试内存模板，冷启动首曲时从本地磁盘缓存懒加载
-            val tpl = cachedLyricsCardTemplate.get()
-                ?: loadScrollCardTemplateFromDisk(classLoader)?.also { loaded ->
-                    cachedLyricsCardTemplate.compareAndSet(null, loaded)
-                }
+            // 当前曲目没有官方歌词卡片：用缓存模板为该曲目注入底部歌词卡片
+            val tpl = cachedTpl ?: run {
+                DebugSnapshotReporter.updateCardStatus("待捕获模板（请先播放一首自带官方歌词的歌曲一次）")
+                return emitted
+            }
+            if (!cfg.enabled || effectiveTrackId.isBlank()) return emitted
+
+            val patchedBytes = SpotifyLyricsProtobuf.patchTrackIdInProtoBytes(tpl.bytes, tpl.srcTrackId, effectiveTrackId)
+            val newCardItem = parseProtobufFromClass(tpl.itemCls, patchedBytes)
+                ?: parseProtobufFromClass(tpl.itemCls, replaceFixedAsciiBytes(tpl.bytes, tpl.srcTrackId, effectiveTrackId))
                 ?: return emitted
-            if (!readConfig().enabled) return emitted
 
-            val (itemCls, tplBytes, srcTrackId) = tpl
-            val patchedBytes = replaceFixedAsciiBytes(tplBytes, srcTrackId, trackId)
-            val newCardItem = parseProtobufFromClass(itemCls, patchedBytes) ?: return emitted
-
-            val injected = tryInjectCardIntoScrollResponse(emitted, structObj, listField, cardList, newCardItem)
+            val injected = tryInjectCardIntoScrollResponse(
+                responseObj = emitted,
+                target = target,
+                newCardItem = newCardItem,
+                patchedCardBytes = patchedBytes,
+                protoFieldNum = tpl.protoFieldNum
+            )
             if (injected != null) {
-                XposedBridge.log("$TAG [Scroll歌词卡] 已为无官方歌词曲目注入底部歌词卡片: $trackId")
-                DebugSnapshotReporter.updateCardStatus("已注入底部卡片 ($trackId)")
-                DebugSnapshotReporter.log("注入底部卡片成功: $trackId")
+                XposedBridge.log("$TAG [Scroll歌词卡] 已为无官方歌词曲目注入底部歌词卡片: $effectiveTrackId")
+                DebugSnapshotReporter.updateCardStatus("已注入底部卡片 ($effectiveTrackId)")
+                DebugSnapshotReporter.log("注入底部卡片成功: $effectiveTrackId")
                 return injected
             } else {
-                XposedBridge.log("$TAG [Scroll歌词卡] 注入失败 (listType=${cardList.javaClass.name}, fieldType=${listField.type.name})")
+                XposedBridge.log("$TAG [Scroll歌词卡] 注入失败 (listType=${cardList.javaClass.name}, fieldType=${target.listField.type.name})")
                 DebugSnapshotReporter.updateCardStatus("卡片注入失败")
             }
             emitted
@@ -663,12 +801,16 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
 
     private fun tryInjectCardIntoScrollResponse(
         responseObj: Any,
-        structObj: Any,
-        listField: Field,
-        cardList: List<*>,
-        newCardItem: Any
+        target: ScrollCardTarget,
+        newCardItem: Any,
+        patchedCardBytes: ByteArray,
+        protoFieldNum: Int
     ): Any? {
-        // 方式 1：直接在 ProtobufList 上如果可变则 add(0, item)
+        val cardList = target.cardList
+        val listField = target.listField
+        val structObj = target.structObj
+
+        // 方式 1：直接在可变列表上 add(0, item)
         if (cardList is MutableList<*>) {
             val ok = runCatching {
                 @Suppress("UNCHECKED_CAST")
@@ -678,14 +820,17 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
             if (ok) return responseObj
         }
 
-        // 方式 2：把新卡片的 Protobuf 字节以 repeated 字段方式拼进 NpvScrollStructure，再整体 parseFrom 重建
-        // 查找 cardList 在 ProtobufList 中的具体实现，如果 listField 接受 ArrayList 也直接替换
+        // 方式 2：若 listField 接受 ArrayList，直接构造新列表写回
         if (listField.type.isAssignableFrom(ArrayList::class.java)) {
             val newList = ArrayList<Any?>(cardList.size + 1)
             newList.add(newCardItem)
             newList.addAll(cardList)
-            listField.set(structObj, newList)
-            return responseObj
+            val ok = runCatching {
+                listField.isAccessible = true
+                listField.set(structObj, newList)
+                true
+            }.getOrDefault(false)
+            if (ok) return responseObj
         }
 
         // 方式 3：通过 ProtobufList 的 mutableCopyWithCapacity(int) 生成可变副本再替换字段
@@ -699,10 +844,41 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                 val ok = runCatching {
                     @Suppress("UNCHECKED_CAST")
                     (newList as MutableList<Any>).add(0, newCardItem)
+                    listField.isAccessible = true
                     listField.set(structObj, newList)
                     true
                 }.getOrDefault(false)
                 if (ok) return responseObj
+            }
+        }
+
+        // 方式 4（兜底）：直接在 Protobuf Wire-Format 字节层插入 repeated 卡片字段并重建 NpvScrollStructure
+        val structBytes = invokeToByteArray(structObj)
+        if (structBytes != null) {
+            val resolvedFieldNum = if (protoFieldNum > 0) {
+                protoFieldNum
+            } else {
+                val firstExisting = cardList.firstOrNull()?.let { invokeToByteArray(it) }
+                SpotifyLyricsProtobuf.findRepeatedFieldNumberForElement(structBytes, firstExisting) ?: 1
+            }
+            val rebuiltBytes = SpotifyLyricsProtobuf.injectRepeatedLengthDelimitedField(
+                parentProtoBytes = structBytes,
+                fieldNumber = resolvedFieldNum,
+                itemBytes = patchedCardBytes,
+                prepend = true
+            )
+            val rebuiltStruct = parseProtobufFromClass(structObj.javaClass, rebuiltBytes, structObj)
+            if (rebuiltStruct != null) {
+                if (target.structField != null) {
+                    val ok = runCatching {
+                        target.structField.isAccessible = true
+                        target.structField.set(target.parentObj, rebuiltStruct)
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return responseObj
+                } else if (responseObj === structObj) {
+                    return rebuiltStruct
+                }
             }
         }
         return null
@@ -852,17 +1028,23 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         result: LyricsResult,
         trackId: String?,
         meta: TrackInfo,
-        config: HookConfig
+        config: HookConfig,
+        applyDisplayPrefs: Boolean = false
     ): LyricsResult {
+        val base = if (applyDisplayPrefs) LyricsEngine.applyDisplayPreferences(result, config) else result
         val totalOffsetMs = config.globalOffsetMs.toLong() + readTrackOffsetMs(trackId ?: meta.trackId, meta.title, meta.artist)
-        return result.withOffset(totalOffsetMs)
+        return base.withOffset(totalOffsetMs)
+    }
+
+    private fun buildCacheSignature(config: HookConfig): String {
+        runCatching { xOverridePrefs.reload() }
+        val ovVer = LyricsOverrideStore.getVersion(xOverridePrefs)
+        return config.activeSources().joinToString(",") { it.name } +
+            "|bm=${config.effectiveBilingualMode.name}|sm=${config.secondaryMode.name}|s=${config.convertToSimplified}|go=${config.globalOffsetMs}|lo=${config.lyriconOffsetMs}|ov=$ovVer"
     }
 
     private fun ensureCacheMatchesConfig(config: HookConfig) {
-        runCatching { xOverridePrefs.reload() }
-        val ovVer = LyricsOverrideStore.getVersion(xOverridePrefs)
-        val orderSig = config.activeSources().joinToString(",") { it.name } +
-            "|bi=${config.enableBilingual}|go=${config.globalOffsetMs}|lo=${config.lyriconOffsetMs}|ov=$ovVer"
+        val orderSig = buildCacheSignature(config)
         if (orderSig != lastSourceSignature) {
             lastSourceSignature = orderSig
             lyricsCacheByKey.clear()
@@ -874,7 +1056,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         ensureCacheMatchesConfig(config)
         val manual = readManualOverride(meta.trackId, meta.title, meta.artist)
         if (manual != null) {
-            val shifted = applyConfiguredOffset(manual, meta.trackId, meta, config)
+            val shifted = applyConfiguredOffset(manual, meta.trackId, meta, config, applyDisplayPrefs = true)
             LyriconBridge.pushLyrics(meta, shifted, config)
             return CompletableFuture.completedFuture(shifted to "手动指定命中 (${shifted.lines.size}行)")
         }
@@ -883,13 +1065,25 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
             LyriconBridge.pushLyrics(meta, cached.first, config)
             return CompletableFuture.completedFuture(cached.first to cached.second)
         }
+        val sig = lastSourceSignature
+        readLyricsFromDiskCache(metaKey, sig)?.let { diskHit ->
+            val shifted = applyConfiguredOffset(diskHit, meta.trackId, meta, config)
+            val chain = "本地缓存命中 (${shifted.provider}, ${shifted.lines.size}行)"
+            lyricsCacheByKey[metaKey] = shifted to chain
+            LyriconBridge.pushLyrics(meta, shifted, config)
+            return CompletableFuture.completedFuture(shifted to chain)
+        }
         return inFlightLyrics.computeIfAbsent(metaKey) {
             CompletableFuture.supplyAsync({
                 try {
                     val trace = LyricsEngine.fetchWithTrace(meta, config)
                     val chain = trace.formatChain()
                     val curCfg = readConfig()
-                    val res = trace.result?.let { applyConfiguredOffset(it, meta.trackId, meta, curCfg) }
+                    val rawHit = trace.result
+                    if (rawHit != null) {
+                        writeLyricsToDiskCache(metaKey, buildCacheSignature(curCfg), rawHit)
+                    }
+                    val res = rawHit?.let { applyConfiguredOffset(it, meta.trackId, meta, curCfg) }
                     if (res != null) {
                         lyricsCacheByKey[metaKey] = res to chain
                         LyriconBridge.pushLyrics(meta, res, curCfg)
@@ -922,9 +1116,9 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         )
         DebugSnapshotReporter.updateTrack(meta.title, meta.artist, trackIdArg ?: meta.trackId, meta.durationMs)
 
-        // 0. 优先命中用户在「实时调试」中手动绑定的歌词覆盖
+        // 0. 优先命中用户在「实况」中手动绑定的歌词覆盖
         val manualOverride = readManualOverride(trackIdArg ?: meta.trackId, meta.title, meta.artist)
-            ?.let { applyConfiguredOffset(it, trackIdArg, meta, config) }
+            ?.let { applyConfiguredOffset(it, trackIdArg, meta, config, applyDisplayPrefs = true) }
         if (manualOverride != null) {
             val chain = "手动指定命中 (${manualOverride.lines.size}行)"
             DebugSnapshotReporter.updateLyrics(
@@ -1257,7 +1451,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         return null
     }
 
-    private fun saveScrollCardTemplateToDisk(className: String, srcTrackId: String, bytes: ByteArray): Boolean {
+    private fun saveScrollCardTemplateToDisk(tpl: ScrollCardTemplate): Boolean {
         return runCatching {
             val dir = resolveCacheDir() ?: return false
             val target = File(dir, SCROLL_TPL_CACHE_FILE)
@@ -1265,25 +1459,28 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
             DataOutputStream(FileOutputStream(tmp)).use { dos ->
                 dos.writeInt(SCROLL_TPL_FORMAT_VERSION)
                 dos.writeLong(spotifyApkStamp)
-                dos.writeUTF(className)
-                dos.writeUTF(srcTrackId)
-                dos.writeInt(bytes.size)
-                dos.write(bytes)
+                dos.writeUTF(tpl.itemCls.name)
+                dos.writeUTF(tpl.srcTrackId)
+                dos.writeUTF(tpl.listFieldName)
+                dos.writeInt(tpl.protoFieldNum)
+                dos.writeInt(tpl.bytes.size)
+                dos.write(tpl.bytes)
             }
             if (target.exists()) target.delete()
             tmp.renameTo(target)
         }.getOrDefault(false)
     }
 
-    private fun loadScrollCardTemplateFromDisk(classLoader: ClassLoader): Triple<Class<*>, ByteArray, String>? {
-        if (!loadedScrollTplFromDisk.compareAndSet(false, true)) return null
+    private fun loadScrollCardTemplateFromDisk(classLoader: ClassLoader): ScrollCardTemplate? {
+        if (loadedScrollTplFromDisk.get()) return null
+        val dir = resolveCacheDir() ?: return null
+        loadedScrollTplFromDisk.set(true)
         return runCatching {
-            val dir = resolveCacheDir() ?: return null
             val file = File(dir, SCROLL_TPL_CACHE_FILE)
             if (!file.exists() || !file.isFile) return null
             DataInputStream(FileInputStream(file)).use { dis ->
                 val version = dis.readInt()
-                if (version != SCROLL_TPL_FORMAT_VERSION) return null
+                if (version != 1 && version != SCROLL_TPL_FORMAT_VERSION) return null
                 val stamp = dis.readLong()
                 if (spotifyApkStamp != 0L && stamp != spotifyApkStamp) {
                     XposedBridge.log("$TAG [Scroll歌词卡] Spotify 版本已变化，忽略旧磁盘模板缓存")
@@ -1291,6 +1488,8 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                 }
                 val className = dis.readUTF()
                 val srcTrackId = dis.readUTF()
+                val listFieldName = if (version >= 2) dis.readUTF() else ""
+                val protoFieldNum = if (version >= 2) dis.readInt() else -1
                 val len = dis.readInt()
                 if (len <= 0 || len > 65536 || srcTrackId.isBlank()) return null
                 val bytes = ByteArray(len)
@@ -1299,14 +1498,56 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                 val cls = runCatching { classLoader.loadClass(className) }.getOrNull() ?: return null
                 // 校验反序列化可用，防止陈旧或损坏缓存导致崩溃
                 if (parseProtobufFromClass(cls, bytes) == null) return null
-                XposedBridge.log("$TAG [Scroll歌词卡] 已从本地缓存加载模板 (from=$srcTrackId, cls=${cls.simpleName}, len=$len)")
+                XposedBridge.log("$TAG [Scroll歌词卡] 已从本地缓存加载模板 (from=$srcTrackId, cls=${cls.simpleName}, field=$listFieldName#$protoFieldNum, len=$len)")
                 DebugSnapshotReporter.updateCardStatus("已从磁盘加载模板 (from=$srcTrackId)")
                 DebugSnapshotReporter.log("磁盘模板加载成功 ($len B)")
-                Triple(cls, bytes, srcTrackId)
+                ScrollCardTemplate(cls, bytes, srcTrackId, listFieldName, protoFieldNum)
             }
         }.onFailure { t ->
             XposedBridge.log("$TAG [Scroll歌词卡] 读取本地模板缓存失败: ${t.message}")
         }.getOrNull()
+    }
+
+    private fun diskCacheFileName(metaKey: String, configSig: String): String {
+        val raw = "$metaKey|$configSig"
+        val digest = java.security.MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) sb.append(String.format("%02x", b.toInt() and 0xff))
+        return "${sb}.json"
+    }
+
+    private fun readLyricsFromDiskCache(metaKey: String, configSig: String): LyricsResult? {
+        return runCatching {
+            val base = resolveCacheDir() ?: return null
+            val dir = File(base, LYRICS_DISK_CACHE_DIR)
+            if (!dir.exists()) return null
+            val file = File(dir, diskCacheFileName(metaKey, configSig))
+            if (!file.exists() || !file.isFile) return null
+            file.setLastModified(System.currentTimeMillis())
+            LyricsOverrideStore.deserializeResult(file.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    private fun writeLyricsToDiskCache(metaKey: String, configSig: String, result: LyricsResult) {
+        runCatching {
+            val base = resolveCacheDir() ?: return
+            val dir = File(base, LYRICS_DISK_CACHE_DIR)
+            if (!dir.exists() && !dir.mkdirs()) return
+            val target = File(dir, diskCacheFileName(metaKey, configSig))
+            val tmp = File(dir, "${target.name}.tmp")
+            tmp.writeText(LyricsOverrideStore.serializeResult(result), Charsets.UTF_8)
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
+            if (files.size > MAX_DISK_CACHE_FILES) {
+                files.sortBy { it.lastModified() }
+                val toDelete = files.size - MAX_DISK_CACHE_FILES
+                for (i in 0 until toDelete) {
+                    runCatching { files[i].delete() }
+                }
+            }
+        }
     }
 
     private fun saveColorDataToDisk(bytes: ByteArray) {
@@ -1321,9 +1562,10 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
     }
 
     private fun loadColorDataFromDisk(): ByteArray? {
-        if (!loadedColorDataFromDisk.compareAndSet(false, true)) return null
+        if (loadedColorDataFromDisk.get()) return null
+        val dir = resolveCacheDir() ?: return null
+        loadedColorDataFromDisk.set(true)
         return runCatching {
-            val dir = resolveCacheDir() ?: return null
             val file = File(dir, COLOR_DATA_CACHE_FILE)
             if (!file.exists() || !file.isFile || file.length() !in 1..1024) return null
             file.readBytes()

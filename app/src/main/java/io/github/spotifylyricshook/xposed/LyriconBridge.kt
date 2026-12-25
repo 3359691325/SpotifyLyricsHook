@@ -139,11 +139,14 @@ object LyriconBridge {
         val adjusted = result.withOffset(config.lyriconOffsetMs.toLong())
         val songId = buildStableSongId(track)
         val firstLine = adjusted.lines.firstOrNull()
-        val sig = "$songId|${adjusted.provider}|${adjusted.lines.size}|${firstLine?.startTimeMs}|${firstLine?.words.hashCode()}|bi=${config.enableBilingual}|lo=${config.lyriconOffsetMs}"
+        val mode = config.effectiveBilingualMode
+        val secMode = config.secondaryMode
+        val sig = "$songId|${adjusted.provider}|${adjusted.lines.size}|${firstLine?.startTimeMs}|${firstLine?.words.hashCode()}|bm=${mode.name}|sm=${secMode.name}|s=${config.convertToSimplified}|lo=${config.lyriconOffsetMs}"
         if (!force && sig == lastPushedSignature) return
         lastPushedSignature = sig
 
-        val (richLines, hasTranslation) = buildRichLyricLines(adjusted, track.durationMs)
+        val built = buildRichLyricLines(adjusted, track.durationMs, config)
+        val richLines = built.lines
         if (richLines.isEmpty()) return
         val hasWords = richLines.any { !it.words.isNullOrEmpty() }
 
@@ -162,17 +165,24 @@ object LyriconBridge {
 
         runCatching {
             p.player.setSong(song)
-            p.player.setDisplayTranslation(config.enableBilingual && hasTranslation)
+            p.player.setDisplayTranslation(mode.needsTranslation && built.hasTranslation)
+            p.player.setDisplayRoma(mode.needsTranslation && built.hasRoma)
             lastPlaybackStateRef.get()?.let { p.player.setPlaybackState(it) }
             val modeLabel = if (hasWords) "逐字" else "逐行"
             if (config.verboseLog) {
-                XposedBridge.log("$TAG 已推送词幕($modeLabel): ${track.title} -> ${result.provider} (${richLines.size} 行, 双语=$hasTranslation, 偏移=${config.lyriconOffsetMs}ms)")
+                XposedBridge.log("$TAG 已推送词幕($modeLabel): ${track.title} -> ${result.provider} (${richLines.size} 行, 翻译=${built.hasTranslation}, 音译=${built.hasRoma}, 偏移=${config.lyriconOffsetMs}ms)")
             }
             DebugSnapshotReporter.log("已推送词幕($modeLabel): ${track.title} (${richLines.size}行)")
         }.onFailure {
             XposedBridge.log("$TAG 推送歌词到词幕失败: ${it.message}")
         }
     }
+
+    internal data class BuiltRichLyrics(
+        val lines: List<RichLyricLine>,
+        val hasTranslation: Boolean,
+        val hasRoma: Boolean
+    )
 
     private fun buildStableSongId(track: TrackInfo): String {
         val normTitle = track.title.trim().lowercase()
@@ -184,16 +194,20 @@ object LyriconBridge {
         }
     }
 
-    private fun buildRichLyricLines(
+    internal fun buildRichLyricLines(
         result: LyricsResult,
-        trackDurationMs: Long
-    ): Pair<List<RichLyricLine>, Boolean> {
+        trackDurationMs: Long,
+        config: HookConfig = HookConfig()
+    ): BuiltRichLyrics {
         val sorted = result.lines
             .filter { it.words.isNotBlank() }
             .sortedBy { it.startTimeMs }
-        if (sorted.isEmpty()) return emptyList<RichLyricLine>() to false
+        if (sorted.isEmpty()) return BuiltRichLyrics(emptyList(), hasTranslation = false, hasRoma = false)
 
+        val mode = config.effectiveBilingualMode
+        val secMode = config.secondaryMode
         var hasTranslation = false
+        var hasRoma = false
         val out = ArrayList<RichLyricLine>(sorted.size)
 
         for (i in sorted.indices) {
@@ -211,26 +225,46 @@ object LyriconBridge {
             }
 
             val raw = cur.words.trim()
-            val mainText: String
-            val transText: String?
-            if (raw.contains('\n')) {
-                val parts = raw.split('\n', limit = 2)
-                val first = parts[0].trim()
-                val second = parts.getOrNull(1)?.trim().orEmpty()
-                if (first.isNotBlank() && second.isNotBlank()) {
-                    mainText = first
-                    transText = second
-                    hasTranslation = true
-                } else {
-                    mainText = first.ifBlank { second }
-                    transText = null
+            val parts = raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            val mainText = parts.firstOrNull().orEmpty()
+            if (mainText.isBlank()) continue
+
+            val fallbackExtra = parts.drop(1).joinToString(" / ").ifBlank { null }
+            val explicitTrans = cur.translation.trim().takeIf { it.isNotBlank() && it != mainText }
+            val explicitRoma = cur.romanization.trim().takeIf { it.isNotBlank() && it != mainText }
+
+            val (transText, romaText) = when (mode) {
+                io.github.spotifylyricshook.config.BilingualMode.ORIGINAL_ONLY,
+                io.github.spotifylyricshook.config.BilingualMode.TRANSLATION_ONLY -> null to null
+
+                io.github.spotifylyricshook.config.BilingualMode.TRANSLATION_FIRST -> {
+                    // 副行优先模式下主行已是译文/音译，将剩余行（原词）放到 translation 副行位展示
+                    val second = fallbackExtra?.takeIf { it != mainText }
+                    second to null
                 }
-            } else {
-                mainText = raw
-                transText = null
+
+                io.github.spotifylyricshook.config.BilingualMode.ORIGINAL_FIRST -> when (secMode) {
+                    io.github.spotifylyricshook.config.SecondaryContentMode.SMART -> when {
+                        explicitTrans != null -> explicitTrans to null
+                        explicitRoma != null -> null to explicitRoma
+                        fallbackExtra != null && fallbackExtra != mainText -> fallbackExtra to null
+                        else -> null to null
+                    }
+                    io.github.spotifylyricshook.config.SecondaryContentMode.TRANSLATION_ONLY -> {
+                        val t = explicitTrans ?: fallbackExtra?.takeIf { it != mainText }
+                        t to null
+                    }
+                    io.github.spotifylyricshook.config.SecondaryContentMode.ROMANIZATION_ONLY -> {
+                        null to explicitRoma
+                    }
+                    io.github.spotifylyricshook.config.SecondaryContentMode.BOTH -> {
+                        explicitTrans to explicitRoma?.takeIf { it != explicitTrans }
+                    }
+                }
             }
 
-            if (mainText.isBlank()) continue
+            if (transText != null) hasTranslation = true
+            if (romaText != null) hasRoma = true
 
             val wordList = if (cur.syllables.isNotEmpty()) {
                 val built = ArrayList<LyricWord>(cur.syllables.size)
@@ -254,10 +288,11 @@ object LyriconBridge {
                     duration = (finalEnd - begin).coerceAtLeast(1L),
                     text = mainText,
                     words = wordList,
-                    translation = transText
+                    translation = transText,
+                    roma = romaText
                 )
             )
         }
-        return out to hasTranslation
+        return BuiltRichLyrics(out, hasTranslation, hasRoma)
     }
 }

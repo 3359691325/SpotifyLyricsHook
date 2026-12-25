@@ -64,7 +64,13 @@ class ProtobufAndConfigRegressionTest {
             )
         )
 
-        val json = LyricsOverrideStore.serializeResult(original)
+        val json = LyricsOverrideStore.serializeResult(
+            result = original,
+            trackId = "track_kugou_1",
+            title = "天凉了",
+            artist = "测试歌手",
+            savedAtMs = 1_700_000_000_000L
+        )
         val restored = LyricsOverrideStore.deserializeResult(json)
         assertNotNull(restored)
         assertEquals(original.provider, restored!!.provider)
@@ -75,5 +81,77 @@ class ProtobufAndConfigRegressionTest {
         assertEquals("天凉了\nIt's cold", restored.lines[0].words)
         assertEquals(3, restored.lines[0].syllables.size)
         assertEquals(LyricSyllable(2000L, 600L, "凉"), restored.lines[0].syllables[1])
+    }
+
+    @Test
+    fun displayPreferences_convertsTraditionalToSimplifiedAndAppliesBilingualModes() {
+        val sample = LyricsResult(
+            provider = "QQ Music",
+            isSynced = true,
+            lines = listOf(
+                LyricLine(
+                    startTimeMs = 1000L,
+                    words = "Look at the stars\n看那滿天星辰為你閃耀",
+                    endTimeMs = 3000L,
+                    syllables = listOf(
+                        LyricSyllable(1000L, 500L, "Look"),
+                        LyricSyllable(1500L, 500L, " stars")
+                    )
+                ),
+                LyricLine(
+                    startTimeMs = 4000L,
+                    words = "說了再見還記得愛過",
+                    endTimeMs = 6000L,
+                    syllables = listOf(
+                        LyricSyllable(4000L, 500L, "說"),
+                        LyricSyllable(4500L, 500L, "了"),
+                        LyricSyllable(5000L, 1000L, "再見")
+                    )
+                )
+            )
+        )
+
+        // 1. 原文 + 译文 + 繁转简
+        val origFirst = io.github.spotifylyricshook.lyrics.LyricsEngine.applyDisplayPreferences(
+            sample,
+            HookConfig(bilingualMode = BilingualMode.ORIGINAL_FIRST, convertToSimplified = true)
+        )
+        assertEquals("Look at the stars\n看那满天星辰为你闪耀", origFirst.lines[0].words)
+        assertEquals(2, origFirst.lines[0].syllables.size)
+        assertEquals("说了再见还记得爱过", origFirst.lines[1].words)
+        assertEquals("说", origFirst.lines[1].syllables[0].text)
+        assertEquals("再见", origFirst.lines[1].syllables[2].text)
+
+        // 2. 译文优先 + 繁转简
+        val transFirst = io.github.spotifylyricshook.lyrics.LyricsEngine.applyDisplayPreferences(
+            sample,
+            HookConfig(bilingualMode = BilingualMode.TRANSLATION_FIRST, convertToSimplified = true)
+        )
+        assertEquals("看那满天星辰为你闪耀\nLook at the stars", transFirst.lines[0].words)
+        assertTrue(transFirst.lines[0].syllables.isEmpty())
+        assertEquals("说了再见还记得爱过", transFirst.lines[1].words)
+        assertEquals(3, transFirst.lines[1].syllables.size)
+
+        // 3. 仅显示中文译文
+        val transOnly = io.github.spotifylyricshook.lyrics.LyricsEngine.applyDisplayPreferences(
+            sample,
+            HookConfig(bilingualMode = BilingualMode.TRANSLATION_ONLY, convertToSimplified = true)
+        )
+        assertEquals("看那满天星辰为你闪耀", transOnly.lines[0].words)
+        assertEquals("说了再见还记得爱过", transOnly.lines[1].words)
+
+        // 4. 仅显示原文 + 关闭繁转简
+        val origOnly = io.github.spotifylyricshook.lyrics.LyricsEngine.applyDisplayPreferences(
+            sample,
+            HookConfig(bilingualMode = BilingualMode.ORIGINAL_ONLY, convertToSimplified = false)
+        )
+        assertEquals("Look at the stars", origOnly.lines[0].words)
+        assertEquals("說了再見還記得愛過", origOnly.lines[1].words)
+    }
+
+    @Test
+    fun hookConfig_legacyEnableBilingualFalseMapsToOriginalOnly() {
+        val legacyOff = HookConfig(enableBilingual = false)
+        assertEquals(BilingualMode.ORIGINAL_ONLY, legacyOff.effectiveBilingualMode)
     }
 }
