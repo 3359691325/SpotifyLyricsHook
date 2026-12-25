@@ -1,11 +1,15 @@
-name: Build LSPosed Module APK
+name: Build & Release APK
 
 on:
   push:
     branches: [ "main", "master" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main", "master" ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -26,11 +30,32 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Run Offline Unit Tests
+        run: gradle :app:testDebugUnitTest --no-daemon
 
-      - name: Upload Debug APK
+      - name: Build Release & Debug APKs
+        run: gradle :app:assembleRelease :app:assembleDebug --no-daemon
+
+      - name: Package APKs & SHA256SUMS
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/SpotifyLyricsHook-v${VER}-release.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/SpotifyLyricsHook-v${VER}-debug.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: SpotifyLyricsHook-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: SpotifyLyricsHook-APKs
+          path: dist/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "SpotifyLyricsHook ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            dist/*
