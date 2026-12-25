@@ -89,7 +89,7 @@ flowchart LR
 > [!NOTE]
 > **已验证兼容的 Spotify 版本**
 > 目前主要基于以下归档版本完成实测与验证：
-> [Google Drive 测试版 Spotify 归档目录](https://drive.google.com/drive/folders/1JjtyyeCmGPorzeAWpOj7R5SdWogcM2dH)
+> [Google Drive 测试版 Spotify_9.2.10Play版本 归档目录](https://drive.google.com/drive/folders/1JjtyyeCmGPorzeAWpOj7R5SdWogcM2dH)
 
 ---
 
