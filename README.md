@@ -12,3 +12,5 @@
 2. 打开 **LSPosed 管理器** -> 启用 **Spotify Lyrics Hook** -> 勾选作用域 **Spotify (`com.spotify.music`)**。
 3. 打开本应用确认顶部显示「LSPosed 模块已激活」，按需调整歌词源与双语开关。
 4. 强行停止并重新打开 Spotify 播放歌曲查看歌词；如有异常可在 LSPosed 日志筛选 `[SpotifyLyricsHook]`。
+仅在此版本测试
+https://drive.google.com/drive/folders/1JjtyyeCmGPorzeAWpOj7R5SdWogcM2dH
