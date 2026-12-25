@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.spotifylyricshook"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "1.0.28"
+        versionCode = 200
+        versionName = "2.0.0"
     }
 
     buildTypes {

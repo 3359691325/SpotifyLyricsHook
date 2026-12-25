@@ -107,8 +107,9 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         if (lpparam.processName != SPOTIFY_PKG) return
 
         spotifyApkStamp = runCatching { File(lpparam.appInfo.sourceDir).lastModified() }.getOrDefault(0L)
-        XposedBridge.log("$TAG v1.0.28 已注入 Spotify 主进程")
-        DebugSnapshotReporter.log("v1.0.28 已注入 Spotify 主进程")
+        val ver = io.github.spotifylyricshook.BuildConfig.VERSION_NAME
+        XposedBridge.log("$TAG v$ver 已注入 Spotify 主进程")
+        DebugSnapshotReporter.log("v$ver 已注入 Spotify 主进程")
         hookMediaSessionMetadata()
         installLyricsHooks(lpparam)
     }
