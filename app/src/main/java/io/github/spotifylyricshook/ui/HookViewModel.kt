@@ -1,6 +1,7 @@
 package io.github.spotifylyricshook.ui
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.spotifylyricshook.config.BilingualMode
@@ -76,6 +77,14 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
         DebugSnapshotStore.clear(getApplication())
     }
 
+    private fun notifySpotifyConfigChanged() {
+        runCatching {
+            val intent = Intent("io.github.spotifylyricshook.ACTION_SYNC_CONFIG")
+                .setPackage("com.spotify.music")
+            getApplication<Application>().sendBroadcast(intent)
+        }
+    }
+
     fun refreshSavedEntries() {
         _savedEntries.value = LyricsOverrideStore.listSavedEntries(getApplication<Application>())
     }
@@ -83,11 +92,13 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
     fun removeSavedEntry(entry: SavedTrackEntry) {
         LyricsOverrideStore.removeSavedEntry(getApplication(), entry)
         refreshSavedEntries()
+        notifySpotifyConfigChanged()
     }
 
     fun clearAllSavedEntries() {
         LyricsOverrideStore.clearAll(getApplication())
         refreshSavedEntries()
+        notifySpotifyConfigChanged()
     }
 
     fun getCurrentTrackOffsetMs(): Int {
@@ -114,6 +125,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
             next
         )
         refreshSavedEntries()
+        notifySpotifyConfigChanged()
         return next
     }
 
@@ -129,6 +141,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
             clamped
         )
         refreshSavedEntries()
+        notifySpotifyConfigChanged()
         return clamped
     }
 
@@ -223,6 +236,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
             )
             DebugSnapshotStore.saveAndEmit(getApplication(), updatedSnap.toJsonString())
             refreshSavedEntries()
+            notifySpotifyConfigChanged()
             _isApplyingOverride.value = false
             onResult(true, "已绑定《${candidate.title}》(${displayed.lines.size}行)，切回 Spotify 即可生效")
         }
@@ -237,6 +251,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
             artist = snap.trackArtist
         )
         refreshSavedEntries()
+        notifySpotifyConfigChanged()
         onDone()
     }
 
@@ -245,6 +260,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
         val synced = rawNext.copy(enableBilingual = rawNext.bilingualMode.needsTranslation)
         _config.value = synced
         HookPrefs.write(prefs, synced)
+        notifySpotifyConfigChanged()
     }
 
     fun setBilingualMode(mode: BilingualMode) {
@@ -260,6 +276,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
         val defaults = HookConfig(themeMode = currentTheme)
         _config.value = defaults
         HookPrefs.write(prefs, defaults)
+        notifySpotifyConfigChanged()
     }
 
     fun testLyricsFetch(input: String) {

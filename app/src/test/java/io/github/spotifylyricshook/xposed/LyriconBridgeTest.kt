@@ -7,7 +7,9 @@ import io.github.spotifylyricshook.lyrics.LyricLine
 import io.github.spotifylyricshook.lyrics.LyricSyllable
 import io.github.spotifylyricshook.lyrics.LyricsEngine
 import io.github.spotifylyricshook.lyrics.LyricsResult
+import io.github.spotifylyricshook.lyrics.TrackInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -133,5 +135,39 @@ class LyriconBridgeTest {
         assertEquals("奔向夜晚", built.lines[1].text)
         assertNull(built.lines[1].translation)
         assertNull(built.lines[1].roma)
+    }
+
+    @Test
+    fun pushSignature_differsOnNegativeOffsetEvenWhenFirstLineClampsToZero() {
+        val track = TrackInfo(trackId = "5VmKEe5ZAa4KwejAQHmsyx", title = "我太笨", artist = "锤娜丽莎", durationMs = 264_596L)
+        val raw = LyricsResult(
+            provider = "QQ Music",
+            isSynced = true,
+            lines = listOf(
+                LyricLine(0L, "我太笨 - 锤娜丽莎", 1200L),
+                LyricLine(15_000L, "第一句歌词", 19_000L),
+                LyricLine(20_000L, "第二句歌词", 24_000L)
+            )
+        )
+        val cfg = HookConfig(lyriconOffsetMs = -300)
+        val sigZero = LyriconBridge.computePushSignature(track, raw.withOffset(0L).withOffset(-300L), cfg)
+        val sigEarly500 = LyriconBridge.computePushSignature(track, raw.withOffset(-500L).withOffset(-300L), cfg)
+        val sigEarly1500 = LyriconBridge.computePushSignature(track, raw.withOffset(-1500L).withOffset(-300L), cfg)
+
+        assertNotEquals("首行归零时 -500ms 偏移签名不得与 0ms 碰撞", sigZero, sigEarly500)
+        assertNotEquals("不同负偏移签名必须唯一", sigEarly500, sigEarly1500)
+    }
+
+    @Test
+    fun isSameTrack_blocksPreloadedNextTrackFromOverwritingCurrent() {
+        val playing = TrackInfo(trackId = "trackA123", title = "当前歌曲", artist = "歌手A", durationMs = 200_000L)
+        val sameByMeta = TrackInfo(trackId = "", title = "当前歌曲", artist = "歌手A", durationMs = 200_000L)
+        val nextPreloaded = TrackInfo(trackId = "trackB456", title = "下一首歌", artist = "歌手B", durationMs = 210_000L)
+        val sameNoId = TrackInfo(trackId = "", title = "当前歌曲", artist = "歌手A", durationMs = 200_000L)
+
+        assertTrue(LyriconBridge.isSameTrack(playing, sameByMeta))
+        assertTrue(LyriconBridge.isSameTrack(sameNoId, playing))
+        assertFalse(LyriconBridge.isSameTrack(playing, nextPreloaded))
+        assertFalse(LyriconBridge.isSameTrack(sameNoId, nextPreloaded))
     }
 }

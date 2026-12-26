@@ -1,7 +1,12 @@
 package io.github.spotifylyricshook.xposed
 
 import android.app.AndroidAppHelper
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.MediaMetadata
+import android.os.Build
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import de.robv.android.xposed.IXposedHookLoadPackage
@@ -57,6 +62,9 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         private const val LYRICS_DISK_CACHE_DIR = "slh_lyrics_cache_v2"
         private const val MAX_DISK_CACHE_FILES = 80
         private const val SCROLL_TPL_FORMAT_VERSION = 2
+        const val ACTION_SYNC_CONFIG = "io.github.spotifylyricshook.ACTION_SYNC_CONFIG"
+
+
     }
 
     private data class ScrollCardTemplate(
@@ -76,6 +84,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
     }
     @Volatile private var lastSourceSignature: String = ""
     @Volatile private var lastLyriconSyncSig: String = ""
+    private val syncReceiverRegistered = AtomicBoolean(false)
     private val scrollLogCounter = AtomicInteger(0)
     private val cachedLyricsCardTemplate = AtomicReference<ScrollCardTemplate?>(null)
     private val loadedScrollTplFromDisk = AtomicBoolean(false)
@@ -143,6 +152,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                             val prev = currentTrackRef.get()
                             val newTrack = TrackInfo("", title, artist, duration)
                             currentTrackRef.set(newTrack)
+                            ensureSyncBroadcastReceiver()
                             if (prev?.title != title || prev.artist != artist) {
                                 XposedBridge.log("$TAG 当前曲目: $title - $artist (${duration}ms)")
                                 DebugSnapshotReporter.updateTrack(title, artist, null, duration)
@@ -163,6 +173,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                 PlaybackState::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        ensureSyncBroadcastReceiver()
                         val state = param.args.firstOrNull() as? PlaybackState
                         val cfg = readConfig()
                         LyriconBridge.onPlaybackStateChanged(state, cfg)
@@ -174,7 +185,7 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                                 lastLyriconSyncSig = syncSig
                                 val cur = currentTrackRef.get()
                                 if (cur != null && cur.title.isNotBlank()) {
-                                    prefetchLyricsAsync(cur, cfg)
+                                    resyncCurrentTrackToLyricon(cur, cfg)
                                 }
                             } else if (lastLyriconSyncSig.isEmpty()) {
                                 lastLyriconSyncSig = syncSig
@@ -1037,11 +1048,80 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         return base.withOffset(totalOffsetMs)
     }
 
+    private fun pushToLyriconIfCurrent(
+        meta: TrackInfo,
+        result: LyricsResult,
+        config: HookConfig,
+        force: Boolean = false
+    ) {
+        if (LyriconBridge.isSameTrack(currentTrackRef.get(), meta)) {
+            LyriconBridge.pushLyrics(meta, result, config, force = force)
+        }
+    }
+
+    private fun ensureSyncBroadcastReceiver() {
+        if (!syncReceiverRegistered.compareAndSet(false, true)) return
+        val app = runCatching { AndroidAppHelper.currentApplication() }.getOrNull()
+        if (app == null) {
+            syncReceiverRegistered.set(false)
+            return
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val cur = currentTrackRef.get() ?: return
+                if (cur.title.isBlank()) return
+                val cfg = readConfig()
+                if (!cfg.enabled || !cfg.sendToLyricon) return
+                prefetchExecutor.execute {
+                    resyncCurrentTrackToLyricon(cur, cfg)
+                }
+            }
+        }
+        val filter = IntentFilter(ACTION_SYNC_CONFIG)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                app.registerReceiver(receiver, filter)
+            }
+            XposedBridge.log("$TAG 已注册配置实时同步广播监听")
+        }.onFailure {
+            syncReceiverRegistered.set(false)
+            XposedBridge.log("$TAG 注册配置同步广播失败: ${it.message}")
+        }
+    }
+
+    /**
+     * 偏移/双语配置变化时 0ms 重算并强制重推词幕，不再清空缓存重复联网。
+     */
+    private fun resyncCurrentTrackToLyricon(cur: TrackInfo, config: HookConfig) {
+        ensureCacheMatchesConfig(config)
+        val effectiveTrackId = cur.trackId.takeIf { it.isNotBlank() }
+        val manual = readManualOverride(effectiveTrackId, cur.title, cur.artist)
+        if (manual != null) {
+            val shifted = applyConfiguredOffset(manual, effectiveTrackId, cur, config, applyDisplayPrefs = true)
+            pushToLyriconIfCurrent(cur, shifted, config, force = true)
+            return
+        }
+        val metaKey = normalizeMetaKey(cur)
+        val rawCached = (effectiveTrackId?.let { lyricsCacheByKey[it] } ?: lyricsCacheByKey[metaKey])?.first
+            ?: readLyricsFromDiskCache(metaKey, lastSourceSignature)
+        if (rawCached != null) {
+            val shifted = applyConfiguredOffset(rawCached, effectiveTrackId, cur, config)
+            pushToLyriconIfCurrent(cur, shifted, config, force = true)
+            return
+        }
+        prefetchLyricsAsync(cur, config, forceLyriconPush = true)
+    }
+
+    /**
+     * 缓存签名仅包含影响歌词文本内容的源顺序、双语/副行模式和繁简开关；
+     * 偏移量 (globalOffsetMs / lyriconOffsetMs / 单曲偏移) 在读取时实时叠加，避免微调偏移触发重新联网。
+     */
     private fun buildCacheSignature(config: HookConfig): String {
-        runCatching { xOverridePrefs.reload() }
-        val ovVer = LyricsOverrideStore.getVersion(xOverridePrefs)
         return config.activeSources().joinToString(",") { it.name } +
-            "|bm=${config.effectiveBilingualMode.name}|sm=${config.secondaryMode.name}|s=${config.convertToSimplified}|go=${config.globalOffsetMs}|lo=${config.lyriconOffsetMs}|ov=$ovVer"
+            "|bm=${config.effectiveBilingualMode.name}|sm=${config.secondaryMode.name}|s=${config.convertToSimplified}"
     }
 
     private fun ensureCacheMatchesConfig(config: HookConfig) {
@@ -1053,25 +1133,30 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun prefetchLyricsAsync(meta: TrackInfo, config: HookConfig): CompletableFuture<Pair<LyricsResult?, String>> {
+    private fun prefetchLyricsAsync(
+        meta: TrackInfo,
+        config: HookConfig,
+        forceLyriconPush: Boolean = false
+    ): CompletableFuture<Pair<LyricsResult?, String>> {
         ensureCacheMatchesConfig(config)
         val manual = readManualOverride(meta.trackId, meta.title, meta.artist)
         if (manual != null) {
             val shifted = applyConfiguredOffset(manual, meta.trackId, meta, config, applyDisplayPrefs = true)
-            LyriconBridge.pushLyrics(meta, shifted, config)
+            pushToLyriconIfCurrent(meta, shifted, config, force = forceLyriconPush)
             return CompletableFuture.completedFuture(shifted to "手动指定命中 (${shifted.lines.size}行)")
         }
         val metaKey = normalizeMetaKey(meta)
-        lyricsCacheByKey[metaKey]?.let { cached ->
-            LyriconBridge.pushLyrics(meta, cached.first, config)
-            return CompletableFuture.completedFuture(cached.first to cached.second)
+        lyricsCacheByKey[metaKey]?.let { (rawCached, chain) ->
+            val shifted = applyConfiguredOffset(rawCached, meta.trackId, meta, config)
+            pushToLyriconIfCurrent(meta, shifted, config, force = forceLyriconPush)
+            return CompletableFuture.completedFuture(shifted to chain)
         }
         val sig = lastSourceSignature
         readLyricsFromDiskCache(metaKey, sig)?.let { diskHit ->
+            val chain = "本地缓存命中 (${diskHit.provider}, ${diskHit.lines.size}行)"
+            lyricsCacheByKey[metaKey] = diskHit to chain
             val shifted = applyConfiguredOffset(diskHit, meta.trackId, meta, config)
-            val chain = "本地缓存命中 (${shifted.provider}, ${shifted.lines.size}行)"
-            lyricsCacheByKey[metaKey] = shifted to chain
-            LyriconBridge.pushLyrics(meta, shifted, config)
+            pushToLyriconIfCurrent(meta, shifted, config, force = forceLyriconPush)
             return CompletableFuture.completedFuture(shifted to chain)
         }
         return inFlightLyrics.computeIfAbsent(metaKey) {
@@ -1083,11 +1168,11 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                     val rawHit = trace.result
                     if (rawHit != null) {
                         writeLyricsToDiskCache(metaKey, buildCacheSignature(curCfg), rawHit)
+                        lyricsCacheByKey[metaKey] = rawHit to chain
                     }
                     val res = rawHit?.let { applyConfiguredOffset(it, meta.trackId, meta, curCfg) }
                     if (res != null) {
-                        lyricsCacheByKey[metaKey] = res to chain
-                        LyriconBridge.pushLyrics(meta, res, curCfg)
+                        pushToLyriconIfCurrent(meta, res, curCfg, force = forceLyriconPush)
                     }
                     res to chain
                 } finally {
@@ -1111,66 +1196,95 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
                 return null
             }
 
+        val resolvedTrackId = trackIdArg?.takeIf { it.isNotBlank() } ?: meta.trackId
+        val resolvedMeta = if (resolvedTrackId.isNotBlank() && meta.trackId != resolvedTrackId) {
+            meta.copy(trackId = resolvedTrackId)
+        } else {
+            meta
+        }
+
+        // 回填当前播放曲目的 trackId，确保单曲偏移同时命中 off_tid 与 off_meta
+        if (resolvedTrackId.isNotBlank()) {
+            val cur = currentTrackRef.get()
+            if (cur != null && cur.trackId.isBlank() && LyriconBridge.isSameTrack(cur, resolvedMeta)) {
+                currentTrackRef.set(cur.copy(trackId = resolvedTrackId))
+            }
+        }
+
         ensureCacheMatchesConfig(config)
-        DebugSnapshotReporter.setPriorityOrder(
-            config.activeSources().joinToString(" → ") { it.shortLabel }.ifBlank { "全部关闭" }
-        )
-        DebugSnapshotReporter.updateTrack(meta.title, meta.artist, trackIdArg ?: meta.trackId, meta.durationMs)
+        val isCurrent = LyriconBridge.isSameTrack(currentTrackRef.get(), resolvedMeta)
+        if (isCurrent) {
+            DebugSnapshotReporter.setPriorityOrder(
+                config.activeSources().joinToString(" → ") { it.shortLabel }.ifBlank { "全部关闭" }
+            )
+            DebugSnapshotReporter.updateTrack(resolvedMeta.title, resolvedMeta.artist, resolvedTrackId, resolvedMeta.durationMs)
+        }
 
         // 0. 优先命中用户在「实况」中手动绑定的歌词覆盖
-        val manualOverride = readManualOverride(trackIdArg ?: meta.trackId, meta.title, meta.artist)
-            ?.let { applyConfiguredOffset(it, trackIdArg, meta, config, applyDisplayPrefs = true) }
+        val manualOverride = readManualOverride(resolvedTrackId, resolvedMeta.title, resolvedMeta.artist)
+            ?.let { applyConfiguredOffset(it, resolvedTrackId, resolvedMeta, config, applyDisplayPrefs = true) }
         if (manualOverride != null) {
             val chain = "手动指定命中 (${manualOverride.lines.size}行)"
-            DebugSnapshotReporter.updateLyrics(
-                manualOverride.provider,
-                when { manualOverride.hasSyllables() -> "逐字同步"; manualOverride.isSynced -> "逐行同步"; else -> "纯文本" },
-                chain,
-                manualOverride.lines
-            )
-            DebugSnapshotReporter.log("命中手动覆盖: ${meta.title} -> ${manualOverride.provider} (${manualOverride.lines.size}行)")
-            LyriconBridge.pushLyrics(meta, manualOverride, config)
-            return meta to manualOverride
+            if (isCurrent) {
+                DebugSnapshotReporter.updateLyrics(
+                    manualOverride.provider,
+                    when { manualOverride.hasSyllables() -> "逐字同步"; manualOverride.isSynced -> "逐行同步"; else -> "纯文本" },
+                    chain,
+                    manualOverride.lines
+                )
+                DebugSnapshotReporter.log("命中手动覆盖: ${resolvedMeta.title} -> ${manualOverride.provider} (${manualOverride.lines.size}行)")
+            }
+            pushToLyriconIfCurrent(resolvedMeta, manualOverride, config)
+            return resolvedMeta to manualOverride
         }
 
-        val metaKey = normalizeMetaKey(meta)
-        val tidKey = trackIdArg?.takeIf { it.isNotBlank() }
+        val metaKey = normalizeMetaKey(resolvedMeta)
+        val tidKey = resolvedTrackId.takeIf { it.isNotBlank() }
         val cachedPair = (tidKey?.let { lyricsCacheByKey[it] } ?: lyricsCacheByKey[metaKey])
         if (cachedPair != null) {
-            val (cached, chain) = cachedPair
-            DebugSnapshotReporter.updateLyrics(
-                cached.provider,
-                "缓存命中 · ${when { cached.hasSyllables() -> "逐字同步"; cached.isSynced -> "逐行同步"; else -> "纯文本" }}",
-                chain,
-                cached.lines
-            )
-            LyriconBridge.pushLyrics(meta, cached, config)
-            return meta to cached
+            val (rawCached, chain) = cachedPair
+            val shifted = applyConfiguredOffset(rawCached, resolvedTrackId, resolvedMeta, config)
+            if (isCurrent) {
+                DebugSnapshotReporter.updateLyrics(
+                    shifted.provider,
+                    "缓存命中 · ${when { shifted.hasSyllables() -> "逐字同步"; shifted.isSynced -> "逐行同步"; else -> "纯文本" }}",
+                    chain,
+                    shifted.lines
+                )
+            }
+            pushToLyriconIfCurrent(resolvedMeta, shifted, config)
+            return resolvedMeta to shifted
         }
 
-        val future = prefetchLyricsAsync(meta, config)
+        val future = prefetchLyricsAsync(resolvedMeta, config)
         val (fetched, chain) = runCatching {
             future.get(6000L, TimeUnit.MILLISECONDS)
         }.getOrElse { null to "抓取超时" }
 
         if (fetched == null) {
-            XposedBridge.log("$TAG 外部歌词源未命中 (${meta.title} - ${meta.artist}) | $chain")
-            DebugSnapshotReporter.updateLyrics("未命中", "全部源无结果", chain, emptyList())
-            DebugSnapshotReporter.log("未命中: ${meta.title} | $chain")
+            XposedBridge.log("$TAG 外部歌词源未命中 (${resolvedMeta.title} - ${resolvedMeta.artist}) | $chain")
+            if (isCurrent) {
+                DebugSnapshotReporter.updateLyrics("未命中", "全部源无结果", chain, emptyList())
+                DebugSnapshotReporter.log("未命中: ${resolvedMeta.title} | $chain")
+            }
             return null
         }
 
-        lyricsCacheByKey[metaKey] = fetched to chain
-        if (tidKey != null) lyricsCacheByKey[tidKey] = fetched to chain
-        DebugSnapshotReporter.updateLyrics(
-            fetched.provider,
-            when { fetched.hasSyllables() -> "逐字同步"; fetched.isSynced -> "逐行同步"; else -> "纯文本" },
-            chain,
-            fetched.lines
-        )
-        DebugSnapshotReporter.log("命中 ${fetched.provider}(${fetched.lines.size}行) | $chain")
-        LyriconBridge.pushLyrics(meta, fetched, config)
-        return meta to fetched
+        // 将原始未偏移缓存同步索引到 trackId（prefetch 已写入 metaKey）
+        if (tidKey != null) {
+            lyricsCacheByKey[metaKey]?.let { lyricsCacheByKey[tidKey] = it }
+        }
+        if (isCurrent) {
+            DebugSnapshotReporter.updateLyrics(
+                fetched.provider,
+                when { fetched.hasSyllables() -> "逐字同步"; fetched.isSynced -> "逐行同步"; else -> "纯文本" },
+                chain,
+                fetched.lines
+            )
+            DebugSnapshotReporter.log("命中 ${fetched.provider}(${fetched.lines.size}行) | $chain")
+        }
+        pushToLyriconIfCurrent(resolvedMeta, fetched, config)
+        return resolvedMeta to fetched
     }
 
     private fun buildFallbackProtobufResponse(

@@ -105,6 +105,8 @@ object LyriconBridge {
     fun onTrackChanged(track: TrackInfo, config: HookConfig) {
         val p = ensureProvider(config) ?: return
         lastPushedSignature = ""
+        // 切歌时清空上一首歌残留的 PlaybackState，防止旧进度（如 03:50）误传给新歌导致状态栏错乱或空白
+        lastPlaybackStateRef.set(null)
         val songId = buildStableSongId(track)
         runCatching {
             p.player.setSong(
@@ -116,7 +118,6 @@ object LyriconBridge {
                     lyrics = emptyList()
                 )
             )
-            lastPlaybackStateRef.get()?.let { p.player.setPlaybackState(it) }
         }.onFailure {
             XposedBridge.log("$TAG 同步切歌占位失败: ${it.message}")
         }
@@ -138,10 +139,8 @@ object LyriconBridge {
 
         val adjusted = result.withOffset(config.lyriconOffsetMs.toLong())
         val songId = buildStableSongId(track)
-        val firstLine = adjusted.lines.firstOrNull()
         val mode = config.effectiveBilingualMode
-        val secMode = config.secondaryMode
-        val sig = "$songId|${adjusted.provider}|${adjusted.lines.size}|${firstLine?.startTimeMs}|${firstLine?.words.hashCode()}|bm=${mode.name}|sm=${secMode.name}|s=${config.convertToSimplified}|lo=${config.lyriconOffsetMs}"
+        val sig = computePushSignature(track, adjusted, config)
         if (!force && sig == lastPushedSignature) return
         lastPushedSignature = sig
 
@@ -183,6 +182,32 @@ object LyriconBridge {
         val hasTranslation: Boolean,
         val hasRoma: Boolean
     )
+
+    /**
+     * 判断候选曲目是否就是当前正在播放的曲目，防止 Spotify 后台预加载队列下一首歌时误覆盖词幕状态栏。
+     */
+    internal fun isSameTrack(current: TrackInfo?, candidate: TrackInfo): Boolean {
+        if (current == null || current.title.isBlank()) return true
+        if (current.trackId.isNotBlank() && candidate.trackId.isNotBlank()) {
+            return current.trackId == candidate.trackId
+        }
+        val titleMatch = current.title.trim().equals(candidate.title.trim(), ignoreCase = true)
+        if (!titleMatch) return false
+        if (current.artist.isBlank() || candidate.artist.isBlank()) return true
+        return current.artist.trim().equals(candidate.artist.trim(), ignoreCase = true)
+    }
+
+    internal fun computePushSignature(track: TrackInfo, adjusted: LyricsResult, config: HookConfig): String {
+        val songId = buildStableSongId(track)
+        val firstLine = adjusted.lines.firstOrNull()
+        // 使用全行时间戳指纹，避免首行 00:00.00 在负偏移钳制为 0 后发生签名碰撞导致推送被丢弃
+        val timeFingerprint = adjusted.lines.fold(17L) { acc, line ->
+            acc * 31L + line.startTimeMs
+        }
+        val mode = config.effectiveBilingualMode
+        val secMode = config.secondaryMode
+        return "$songId|${adjusted.provider}|${adjusted.lines.size}|$timeFingerprint|${firstLine?.words.hashCode()}|bm=${mode.name}|sm=${secMode.name}|s=${config.convertToSimplified}|lo=${config.lyriconOffsetMs}"
+    }
 
     private fun buildStableSongId(track: TrackInfo): String {
         val normTitle = track.title.trim().lowercase()
