@@ -194,6 +194,6 @@ object HookPrefs {
             .putString(KEY_CUSTOM_HOST, config.customHost.trim())
             .putBoolean(KEY_VERBOSE_LOG, config.verboseLog)
             .putString(KEY_THEME_MODE, config.themeMode.name)
-            .apply()
+            .commit()
     }
 }

@@ -167,6 +167,7 @@ fun EngineScreen(
                 subtitle = "同时作用于 Spotify 应用内歌词与词幕状态栏",
                 offsetMs = config.globalOffsetMs,
                 rangeMs = -2000..2000,
+                onLiveChange = { live -> vm.previewConfigOffsets(globalOffsetMs = live) },
                 onChange = { next -> vm.updateConfig { it.copy(globalOffsetMs = next) } }
             )
             HorizontalDivider(
@@ -184,6 +185,7 @@ fun EngineScreen(
                 offsetMs = config.lyriconOffsetMs,
                 rangeMs = -2000..2000,
                 enabled = config.sendToLyricon,
+                onLiveChange = { live -> vm.previewConfigOffsets(lyriconOffsetMs = live) },
                 onChange = { next -> vm.updateConfig { it.copy(lyriconOffsetMs = next) } }
             )
         }

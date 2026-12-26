@@ -1144,6 +1144,13 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         val manual = readManualOverride(effectiveTrackId, cur.title, cur.artist)
         if (manual != null) {
             val shifted = applyConfiguredOffset(manual, effectiveTrackId, cur, config, applyDisplayPrefs = true)
+            val offMs = config.globalOffsetMs.toLong() + readTrackOffsetMs(effectiveTrackId, cur.title, cur.artist)
+            DebugSnapshotReporter.updateLyrics(
+                shifted.provider,
+                when { shifted.hasSyllables() -> "逐字同步"; shifted.isSynced -> "逐行同步"; else -> "纯文本" },
+                "实时偏移 (${offMs}ms) · 手动指定 (${shifted.lines.size}行)",
+                shifted.lines
+            )
             pushToLyriconIfCurrent(cur, shifted, config, force = true)
             return
         }
@@ -1152,6 +1159,13 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
             ?: readLyricsFromDiskCache(metaKey, lastSourceSignature)
         if (rawCached != null) {
             val shifted = applyConfiguredOffset(rawCached, effectiveTrackId, cur, config)
+            val offMs = config.globalOffsetMs.toLong() + readTrackOffsetMs(effectiveTrackId, cur.title, cur.artist)
+            DebugSnapshotReporter.updateLyrics(
+                shifted.provider,
+                when { shifted.hasSyllables() -> "逐字同步"; shifted.isSynced -> "逐行同步"; else -> "纯文本" },
+                "实时偏移 (${offMs}ms) · ${shifted.provider} (${shifted.lines.size}行)",
+                shifted.lines
+            )
             pushToLyriconIfCurrent(cur, shifted, config, force = true)
             return
         }

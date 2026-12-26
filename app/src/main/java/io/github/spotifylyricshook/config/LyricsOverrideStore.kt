@@ -71,7 +71,7 @@ object LyricsOverrideStore {
             editor.putString(buildMetaKey(title, artist), json)
         }
         editor.putLong(KEY_VERSION, System.currentTimeMillis())
-        editor.apply()
+        editor.commit()
     }
 
     fun removeOverride(
@@ -89,7 +89,7 @@ object LyricsOverrideStore {
             editor.remove(buildMetaKey(title, artist))
         }
         editor.putLong(KEY_VERSION, System.currentTimeMillis())
-        editor.apply()
+        editor.commit()
     }
 
     fun hasOverride(
@@ -136,7 +136,7 @@ object LyricsOverrideStore {
             if (title.isNotBlank()) editor.putInt(buildOffsetMetaKey(title, artist), offsetMs)
         }
         editor.putLong(KEY_VERSION, System.currentTimeMillis())
-        editor.apply()
+        editor.commit()
     }
 
     fun readTrackOffset(
@@ -279,7 +279,7 @@ object LyricsOverrideStore {
             editor.remove(buildOffsetMetaKey(entry.title, entry.artist))
         }
         editor.putLong(KEY_VERSION, System.currentTimeMillis())
-        editor.apply()
+        editor.commit()
     }
 
     fun clearAll(context: Context) {
@@ -287,7 +287,7 @@ object LyricsOverrideStore {
         prefs.edit()
             .clear()
             .putLong(KEY_VERSION, System.currentTimeMillis())
-            .apply()
+            .commit()
     }
 
     internal fun serializeResult(

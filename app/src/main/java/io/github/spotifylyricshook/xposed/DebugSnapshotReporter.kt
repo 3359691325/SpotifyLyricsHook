@@ -45,9 +45,16 @@ object DebugSnapshotReporter {
     }
 
     fun updateTrack(title: String, artist: String, tid: String?, duration: Long) {
+        val trackChanged = !trackTitle.equals(title, ignoreCase = true) ||
+            !trackArtist.equals(artist, ignoreCase = true)
         trackTitle = title
         trackArtist = artist
-        if (!tid.isNullOrBlank()) trackId = tid
+        if (!tid.isNullOrBlank()) {
+            trackId = tid
+        } else if (trackChanged) {
+            // 切歌时清空上一首歌残留的 trackId，防止新歌误读上一首歌的单曲偏移或手动覆盖
+            trackId = ""
+        }
         if (duration > 0L) durationMs = duration
         dispatch()
     }

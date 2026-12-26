@@ -407,11 +407,14 @@ fun TimingOffsetControl(
     onChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    compact: Boolean = false
+    compact: Boolean = false,
+    resetKey: Any = Unit,
+    onLiveChange: ((Int) -> Unit)? = null
 ) {
     val haptic = LocalHapticFeedback.current
-    var sliderValue by remember(offsetMs) { mutableFloatStateOf(offsetMs.toFloat()) }
-    var lastSnapped by remember(offsetMs) { mutableIntStateOf(offsetMs) }
+    var sliderValue by remember(offsetMs, resetKey) { mutableFloatStateOf(offsetMs.toFloat()) }
+    var lastSnapped by remember(offsetMs, resetKey) { mutableIntStateOf(offsetMs) }
+    var lastLiveEmitMs by remember { mutableStateOf(0L) }
 
     val displayMs = sliderValue.roundToInt()
     val (badgeText, badgeBg, badgeFg) = when {
@@ -465,11 +468,18 @@ fun TimingOffsetControl(
             value = sliderValue.coerceIn(rangeMs.first.toFloat(), rangeMs.last.toFloat()),
             enabled = enabled,
             onValueChange = { raw ->
-                val snapped = (raw / 50f).roundToInt() * 50
+                val snapped = ((raw / 50f).roundToInt() * 50).coerceIn(rangeMs.first, rangeMs.last)
                 sliderValue = snapped.toFloat()
                 if (snapped != lastSnapped) {
                     lastSnapped = snapped
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (onLiveChange != null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastLiveEmitMs >= 120L) {
+                            lastLiveEmitMs = now
+                            onLiveChange(snapped)
+                        }
+                    }
                 }
             },
             onValueChangeFinished = {

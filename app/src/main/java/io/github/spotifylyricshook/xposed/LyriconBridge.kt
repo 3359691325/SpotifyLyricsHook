@@ -5,6 +5,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.SystemClock
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import de.robv.android.xposed.XposedBridge
 import io.github.proify.lyricon.lyric.model.LyricWord
@@ -37,6 +38,7 @@ object LyriconBridge {
     private val resyncScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "slh-lyricon-sync").apply { isDaemon = true }
     }
+    private val pendingResyncTask = AtomicReference<ScheduledFuture<*>?>(null)
 
     private fun ensureProvider(config: HookConfig): LyriconProvider? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
@@ -187,14 +189,15 @@ object LyriconBridge {
                 p.player.setPlaybackState(curState)
                 // 词幕服务端 setSong 走异步解码队列且 LyricPlayerView.song=value 会 reset()；
                 // 延迟 80ms 补发一次 seekTo(当前实时进度) 强制视图层立刻重排当前行与逐字进度，无需手动刷新/暂停
-                resyncScheduler.schedule({
+                val nextTask = resyncScheduler.schedule({
                     runCatching {
                         val latest = lastPlaybackStateRef.get() ?: curState
                         val nowPos = estimateCurrentPositionMs(latest)
-                        p.player.seekTo(nowPos)
                         p.player.setPlaybackState(latest)
+                        p.player.seekTo(nowPos)
                     }
-                }, 80L, TimeUnit.MILLISECONDS)
+                }, 100L, TimeUnit.MILLISECONDS)
+                pendingResyncTask.getAndSet(nextTask)?.cancel(false)
             }
             val modeLabel = if (hasWords) "逐字" else "逐行"
             val totalOff = appliedTrackAndGlobalOffsetMs + config.lyriconOffsetMs

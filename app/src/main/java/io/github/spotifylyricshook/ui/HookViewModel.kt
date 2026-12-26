@@ -77,10 +77,27 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
         DebugSnapshotStore.clear(getApplication())
     }
 
-    private fun notifySpotifyConfigChanged() {
+    private fun notifySpotifyConfigChanged(
+        trackId: String? = null,
+        trackTitle: String? = null,
+        trackArtist: String? = null,
+        trackOffsetMs: Int? = null
+    ) {
         runCatching {
+            val cfg = _config.value
             val intent = Intent("io.github.spotifylyricshook.ACTION_SYNC_CONFIG")
                 .setPackage("com.spotify.music")
+                .putExtra("global_offset_ms", cfg.globalOffsetMs)
+                .putExtra("lyricon_offset_ms", cfg.lyriconOffsetMs)
+                .putExtra("send_to_lyricon", cfg.sendToLyricon)
+                .putExtra("enabled", cfg.enabled)
+            if (trackOffsetMs != null) {
+                intent.putExtra("has_track_offset", true)
+                intent.putExtra("track_offset_ms", trackOffsetMs)
+                if (!trackId.isNullOrBlank()) intent.putExtra("track_id", trackId)
+                if (!trackTitle.isNullOrBlank()) intent.putExtra("track_title", trackTitle)
+                if (!trackArtist.isNullOrBlank()) intent.putExtra("track_artist", trackArtist)
+            }
             getApplication<Application>().sendBroadcast(intent)
         }
     }
@@ -92,7 +109,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
     fun removeSavedEntry(entry: SavedTrackEntry) {
         LyricsOverrideStore.removeSavedEntry(getApplication(), entry)
         refreshSavedEntries()
-        notifySpotifyConfigChanged()
+        notifySpotifyConfigChanged(entry.trackId, entry.title, entry.artist, 0)
     }
 
     fun clearAllSavedEntries() {
@@ -125,8 +142,30 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
             next
         )
         refreshSavedEntries()
-        notifySpotifyConfigChanged()
+        notifySpotifyConfigChanged(snap.trackId, snap.trackTitle, snap.trackArtist, next)
         return next
+    }
+
+    /** 拖动单曲滑块期间零磁盘 IO 实时广播预览，松手后再落盘 */
+    fun previewCurrentTrackOffsetMs(targetMs: Int) {
+        val snap = debugSnapshot.value
+        if (snap.trackTitle.isBlank() && snap.trackId.isBlank()) return
+        val clamped = targetMs.coerceIn(-10_000, 10_000)
+        notifySpotifyConfigChanged(snap.trackId, snap.trackTitle, snap.trackArtist, clamped)
+    }
+
+    /** 拖动全局/词幕滑块期间零磁盘 IO 实时广播预览 */
+    fun previewConfigOffsets(globalOffsetMs: Int? = null, lyriconOffsetMs: Int? = null) {
+        val cfg = _config.value
+        runCatching {
+            val intent = Intent("io.github.spotifylyricshook.ACTION_SYNC_CONFIG")
+                .setPackage("com.spotify.music")
+                .putExtra("global_offset_ms", globalOffsetMs ?: cfg.globalOffsetMs)
+                .putExtra("lyricon_offset_ms", lyriconOffsetMs ?: cfg.lyriconOffsetMs)
+                .putExtra("send_to_lyricon", cfg.sendToLyricon)
+                .putExtra("enabled", cfg.enabled)
+            getApplication<Application>().sendBroadcast(intent)
+        }
     }
 
     fun setCurrentTrackOffsetMs(targetMs: Int): Int {
@@ -141,7 +180,7 @@ class HookViewModel(application: Application) : AndroidViewModel(application) {
             clamped
         )
         refreshSavedEntries()
-        notifySpotifyConfigChanged()
+        notifySpotifyConfigChanged(snap.trackId, snap.trackTitle, snap.trackArtist, clamped)
         return clamped
     }
 

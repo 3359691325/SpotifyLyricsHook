@@ -330,6 +330,10 @@ fun LiveScreen(
                         offsetMs = trackOffsetMs,
                         rangeMs = -3000..3000,
                         compact = true,
+                        resetKey = "${snap.trackId}|${snap.trackTitle}|${snap.trackArtist}",
+                        onLiveChange = { live ->
+                            vm.previewCurrentTrackOffsetMs(live)
+                        },
                         onChange = { next ->
                             trackOffsetMs = vm.setCurrentTrackOffsetMs(next)
                         }
