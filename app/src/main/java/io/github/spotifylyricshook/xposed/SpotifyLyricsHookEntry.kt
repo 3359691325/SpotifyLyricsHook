@@ -85,6 +85,10 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
     @Volatile private var lastSourceSignature: String = ""
     @Volatile private var lastLyriconSyncSig: String = ""
     private val syncReceiverRegistered = AtomicBoolean(false)
+    // 进程内热偏移缓存：由广播 Intent 直传立即写入，绕过 XSharedPreferences 异步落盘与秒级 mtime 缓存竞态
+    private val liveTrackOffsets = ConcurrentHashMap<String, Long>()
+    @Volatile private var liveGlobalOffsetOverride: Int? = null
+    @Volatile private var liveLyriconOffsetOverride: Int? = null
     private val scrollLogCounter = AtomicInteger(0)
     private val cachedLyricsCardTemplate = AtomicReference<ScrollCardTemplate?>(null)
     private val loadedScrollTplFromDisk = AtomicBoolean(false)
@@ -678,11 +682,11 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
             val cfg = readConfig()
             val effectiveTrackId = trackId.ifBlank { currentTrackRef.get()?.trackId.orEmpty() }
 
-            // 提前热身外部歌词预取，让底部卡片出现时歌词已经就绪
+            // 提前热身外部歌词预取（若内存已有缓存则跳过，避免切回界面刷新 Scroll 卡片时重复推送词幕）
             if (cfg.enabled && effectiveTrackId.isNotBlank()) {
                 val warmMeta = trackInfoById[effectiveTrackId]
                     ?: currentTrackRef.get()?.takeIf { it.title.isNotBlank() }
-                if (warmMeta != null) {
+                if (warmMeta != null && !lyricsCacheByKey.containsKey(normalizeMetaKey(warmMeta))) {
                     prefetchLyricsAsync(warmMeta, cfg)
                 }
             }
@@ -1032,6 +1036,13 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
     }
 
     private fun readTrackOffsetMs(trackId: String?, title: String, artist: String): Long {
+        if (!trackId.isNullOrBlank()) {
+            liveTrackOffsets[LyricsOverrideStore.buildOffsetTrackKey(trackId)]?.let { return it }
+        }
+        if (title.isNotBlank()) {
+            liveTrackOffsets[LyricsOverrideStore.buildOffsetMetaKey(title, artist)]?.let { return it }
+            liveTrackOffsets["off_title:${title.trim().lowercase()}"]?.let { return it }
+        }
         runCatching { xOverridePrefs.reload() }
         return LyricsOverrideStore.readTrackOffset(xOverridePrefs, trackId, title, artist).toLong()
     }
@@ -1055,7 +1066,8 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         force: Boolean = false
     ) {
         if (LyriconBridge.isSameTrack(currentTrackRef.get(), meta)) {
-            LyriconBridge.pushLyrics(meta, result, config, force = force)
+            val applied = config.globalOffsetMs.toLong() + readTrackOffsetMs(meta.trackId, meta.title, meta.artist)
+            LyriconBridge.pushLyrics(meta, result, config, force = force, appliedTrackAndGlobalOffsetMs = applied)
         }
     }
 
@@ -1068,10 +1080,41 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
         }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                val cur = currentTrackRef.get() ?: return
-                if (cur.title.isBlank()) return
+                val cur = currentTrackRef.get()
+                if (intent != null) {
+                    if (intent.hasExtra("global_offset_ms")) {
+                        liveGlobalOffsetOverride = intent.getIntExtra("global_offset_ms", 0)
+                    }
+                    if (intent.hasExtra("lyricon_offset_ms")) {
+                        liveLyriconOffsetOverride = intent.getIntExtra("lyricon_offset_ms", -300)
+                    }
+                    if (intent.getBooleanExtra("has_track_offset", false)) {
+                        val offMs = intent.getIntExtra("track_offset_ms", 0).toLong()
+                        val tid = intent.getStringExtra("track_id").orEmpty()
+                        val title = intent.getStringExtra("track_title").orEmpty()
+                        val artist = intent.getStringExtra("track_artist").orEmpty()
+                        if (tid.isNotBlank()) {
+                            liveTrackOffsets[LyricsOverrideStore.buildOffsetTrackKey(tid)] = offMs
+                        }
+                        if (title.isNotBlank()) {
+                            liveTrackOffsets[LyricsOverrideStore.buildOffsetMetaKey(title, artist)] = offMs
+                            liveTrackOffsets["off_title:${title.trim().lowercase()}"] = offMs
+                        }
+                        // 同步绑定到当前 MediaSession 曲目键，避免 ContextTrack 与 MediaSession 歌手格式差异导致未命中
+                        if (cur != null && cur.title.isNotBlank()) {
+                            if (cur.trackId.isNotBlank()) {
+                                liveTrackOffsets[LyricsOverrideStore.buildOffsetTrackKey(cur.trackId)] = offMs
+                            }
+                            liveTrackOffsets[LyricsOverrideStore.buildOffsetMetaKey(cur.title, cur.artist)] = offMs
+                            liveTrackOffsets["off_title:${cur.title.trim().lowercase()}"] = offMs
+                        }
+                    }
+                }
+                if (cur == null || cur.title.isBlank()) return
                 val cfg = readConfig()
                 if (!cfg.enabled || !cfg.sendToLyricon) return
+                val trackOff = readTrackOffsetMs(cur.trackId, cur.title, cur.artist)
+                DebugSnapshotReporter.log("实时同步偏移: 单曲=${trackOff}ms, 全局=${cfg.globalOffsetMs}ms, 词幕=${cfg.lyriconOffsetMs}ms")
                 prefetchExecutor.execute {
                     resyncCurrentTrackToLyricon(cur, cfg)
                 }
@@ -1689,6 +1732,16 @@ class SpotifyLyricsHookEntry : IXposedHookLoadPackage {
 
     private fun readConfig(): HookConfig {
         runCatching { xPrefs.reload() }
-        return HookPrefs.read(xPrefs)
+        val base = HookPrefs.read(xPrefs)
+        val liveGo = liveGlobalOffsetOverride
+        val liveLo = liveLyriconOffsetOverride
+        return if (liveGo != null || liveLo != null) {
+            base.copy(
+                globalOffsetMs = liveGo ?: base.globalOffsetMs,
+                lyriconOffsetMs = liveLo ?: base.lyriconOffsetMs
+            )
+        } else {
+            base
+        }
     }
 }

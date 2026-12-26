@@ -3,6 +3,9 @@ package io.github.spotifylyricshook.xposed
 import android.app.AndroidAppHelper
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.SystemClock
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import de.robv.android.xposed.XposedBridge
 import io.github.proify.lyricon.lyric.model.LyricWord
 import io.github.proify.lyricon.lyric.model.RichLyricLine
@@ -31,6 +34,9 @@ object LyriconBridge {
     @Volatile private var isRegistered: Boolean = false
     @Volatile private var lastPushedSignature: String = ""
     private val lastPlaybackStateRef = AtomicReference<PlaybackState?>(null)
+    private val resyncScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "slh-lyricon-sync").apply { isDaemon = true }
+    }
 
     private fun ensureProvider(config: HookConfig): LyriconProvider? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
@@ -105,8 +111,12 @@ object LyriconBridge {
     fun onTrackChanged(track: TrackInfo, config: HookConfig) {
         val p = ensureProvider(config) ?: return
         lastPushedSignature = ""
-        // 切歌时清空上一首歌残留的 PlaybackState，防止旧进度（如 03:50）误传给新歌导致状态栏错乱或空白
-        lastPlaybackStateRef.set(null)
+        // 仅清理上一首歌残留的高进度 PlaybackState（>5s），保留 Spotify 先于 setMetadata 发出的新歌起始状态
+        lastPlaybackStateRef.get()?.let { prev ->
+            if (prev.position > 5_000L) {
+                lastPlaybackStateRef.set(null)
+            }
+        }
         val songId = buildStableSongId(track)
         runCatching {
             p.player.setSong(
@@ -133,7 +143,13 @@ object LyriconBridge {
         }
     }
 
-    fun pushLyrics(track: TrackInfo, result: LyricsResult, config: HookConfig, force: Boolean = false) {
+    fun pushLyrics(
+        track: TrackInfo,
+        result: LyricsResult,
+        config: HookConfig,
+        force: Boolean = false,
+        appliedTrackAndGlobalOffsetMs: Long = 0L
+    ) {
         val p = ensureProvider(config) ?: return
         if (result.lines.isEmpty()) return
 
@@ -166,12 +182,26 @@ object LyriconBridge {
             p.player.setSong(song)
             p.player.setDisplayTranslation(mode.needsTranslation && built.hasTranslation)
             p.player.setDisplayRoma(mode.needsTranslation && built.hasRoma)
-            lastPlaybackStateRef.get()?.let { p.player.setPlaybackState(it) }
-            val modeLabel = if (hasWords) "逐字" else "逐行"
-            if (config.verboseLog) {
-                XposedBridge.log("$TAG 已推送词幕($modeLabel): ${track.title} -> ${result.provider} (${richLines.size} 行, 翻译=${built.hasTranslation}, 音译=${built.hasRoma}, 偏移=${config.lyriconOffsetMs}ms)")
+            val curState = lastPlaybackStateRef.get()
+            if (curState != null) {
+                p.player.setPlaybackState(curState)
+                // 词幕服务端 setSong 走异步解码队列且 LyricPlayerView.song=value 会 reset()；
+                // 延迟 80ms 补发一次 seekTo(当前实时进度) 强制视图层立刻重排当前行与逐字进度，无需手动刷新/暂停
+                resyncScheduler.schedule({
+                    runCatching {
+                        val latest = lastPlaybackStateRef.get() ?: curState
+                        val nowPos = estimateCurrentPositionMs(latest)
+                        p.player.seekTo(nowPos)
+                        p.player.setPlaybackState(latest)
+                    }
+                }, 80L, TimeUnit.MILLISECONDS)
             }
-            DebugSnapshotReporter.log("已推送词幕($modeLabel): ${track.title} (${richLines.size}行)")
+            val modeLabel = if (hasWords) "逐字" else "逐行"
+            val totalOff = appliedTrackAndGlobalOffsetMs + config.lyriconOffsetMs
+            if (config.verboseLog) {
+                XposedBridge.log("$TAG 已推送词幕($modeLabel): ${track.title} -> ${result.provider} (${richLines.size} 行, 翻译=${built.hasTranslation}, 音译=${built.hasRoma}, 总偏移=${totalOff}ms[单曲+全局=${appliedTrackAndGlobalOffsetMs}ms, 词幕=${config.lyriconOffsetMs}ms])")
+            }
+            DebugSnapshotReporter.log("已推送词幕($modeLabel): ${track.title} (${richLines.size}行, 总偏移=${totalOff}ms)")
         }.onFailure {
             XposedBridge.log("$TAG 推送歌词到词幕失败: ${it.message}")
         }
@@ -209,11 +239,21 @@ object LyriconBridge {
         return "$songId|${adjusted.provider}|${adjusted.lines.size}|$timeFingerprint|${firstLine?.words.hashCode()}|bm=${mode.name}|sm=${secMode.name}|s=${config.convertToSimplified}|lo=${config.lyriconOffsetMs}"
     }
 
+    private fun estimateCurrentPositionMs(state: PlaybackState): Long {
+        val base = state.position.coerceAtLeast(0L)
+        if (state.state != PlaybackState.STATE_PLAYING || state.lastPositionUpdateTime <= 0L) {
+            return base
+        }
+        val delta = (SystemClock.elapsedRealtime() - state.lastPositionUpdateTime).coerceAtLeast(0L)
+        val speed = if (state.playbackSpeed > 0f) state.playbackSpeed else 1f
+        return (base + (delta * speed).toLong()).coerceAtLeast(0L)
+    }
+
     private fun buildStableSongId(track: TrackInfo): String {
+        // 统一使用纯歌名作为稳定 ID（避免 MediaSession 与 ContextTrack 繁简/副歌手差异导致重复推送）
         val normTitle = track.title.trim().lowercase()
-        val normArtist = track.artist.trim().lowercase()
         return if (normTitle.isNotBlank()) {
-            "spotify:$normTitle|$normArtist"
+            "spotify:$normTitle"
         } else {
             "spotify:${track.trackId.ifBlank { "unknown" }}"
         }
